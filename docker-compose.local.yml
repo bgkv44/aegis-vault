@@ -1,0 +1,6 @@
+# Local release helper overrides: publishes the app on 127.0.0.1:3000 only.
+# Usage: docker compose -p aegis-vault -f docker-compose.yml -f docker-compose.local.yml up -d --build postgres redis app
+services:
+  app:
+    ports:
+      - "127.0.0.1:3000:3000"

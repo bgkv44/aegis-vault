@@ -1,0 +1,36 @@
+name: aegis-vault-dev
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: vault
+      POSTGRES_PASSWORD: vault_dev_password_change_me
+      POSTGRES_DB: vault
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - dev_pgdata:/var/lib/postgresql/data
+      - ./scripts/init-test-db.sh:/docker-entrypoint-initdb.d/init-test-db.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vault -d vault"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--requirepass", "vault_redis_dev_password", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:56379:6379"
+    volumes:
+      - dev_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "vault_redis_dev_password", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  dev_pgdata:
+  dev_redisdata:

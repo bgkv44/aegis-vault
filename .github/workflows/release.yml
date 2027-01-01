@@ -1,0 +1,135 @@
+name: Release
+
+on:
+  push:
+    branches: [release]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Verify, build and publish release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: vault
+          POSTGRES_PASSWORD: vault_dev_password_change_me
+          POSTGRES_DB: vault
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U vault -d vault"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 56379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Write test environment
+        run: |
+          cat > .env.test <<'EOF'
+          NODE_ENV=test
+          APP_URL=http://127.0.0.1:3000
+          BETTER_AUTH_URL=http://127.0.0.1:3000
+          BETTER_AUTH_SECRET=test-secret-only-for-automated-tests-0123456789abcdef
+          DATABASE_URL=postgres://vault_app:test_app_db_password_0123456789abcdef@127.0.0.1:55432/vault_test
+          REDIS_URL=redis://127.0.0.1:56379/1
+          TRUSTED_PROXY_IPS=127.0.0.1,::1
+          ADMIN_USERNAME=admin
+          SESSION_MAX_AGE_HOURS=12
+          SESSION_UPDATE_AGE_MINUTES=60
+          PROXY_SHARED_SECRET=test-proxy-secret-0123456789abcdef0123456789
+          POSTGRES_APP_USER=vault_app
+          POSTGRES_APP_PASSWORD=test_app_db_password_0123456789abcdef
+          ADMIN_DATABASE_URL=postgres://vault:vault_dev_password_change_me@127.0.0.1:55432/vault_test
+          EOF
+
+      - name: Create test database
+        run: |
+          node --input-type=module -e "import postgres from 'postgres'; const sql = postgres('postgres://vault:vault_dev_password_change_me@127.0.0.1:55432/vault'); await sql.unsafe('CREATE DATABASE vault_test'); await sql.end();"
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Tests
+        run: npm test
+
+      - name: Build
+        run: npm run build
+        env:
+          NODE_ENV: production
+          APP_URL: http://127.0.0.1:3000
+          BETTER_AUTH_URL: http://127.0.0.1:3000
+          BETTER_AUTH_SECRET: build-time-placeholder-secret-not-used-at-runtime-0000
+          DATABASE_URL: postgres://build:build@127.0.0.1:5432/build
+          REDIS_URL: redis://127.0.0.1:6379/0
+
+      - name: Build release archive
+        run: bash scripts/build-release.sh
+
+      - name: Verify archive
+        run: |
+          VERSION="$(node -e "process.stdout.write(JSON.parse(require('node:fs').readFileSync('package.json','utf8')).version)")"
+          unzip -l "release/AegisVault-${VERSION}.zip" | grep -q "AegisVault-${VERSION}/install.sh"
+          (cd release && sha256sum -c SHA256SUMS.txt)
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="$(node -e "process.stdout.write(JSON.parse(require('node:fs').readFileSync('package.json','utf8')).version)")"
+          TAG="v${VERSION}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists. Bump the version in package.json to publish a new release."
+            exit 0
+          fi
+          PREV_TAG="$(git describe --tags --abbrev=0 --exclude "$TAG" 2>/dev/null || true)"
+          NOTES="release/RELEASE_NOTES.md"
+          {
+            echo "## Что изменилось"
+            echo
+            if [ -n "$PREV_TAG" ]; then
+              git log --pretty=format:'- %s' "${PREV_TAG}..HEAD"
+              echo
+              echo
+              echo "Сравнение с прошлой версией: https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${TAG}"
+            else
+              git log --pretty=format:'- %s' HEAD
+              echo
+              echo
+              echo "Все коммиты: https://github.com/${GITHUB_REPOSITORY}/commits/${TAG}"
+            fi
+          } > "$NOTES"
+          gh release create "$TAG" \
+            "release/AegisVault-${VERSION}.zip" \
+            "release/SHA256SUMS.txt" \
+            --title "Aegis Vault ${VERSION}" \
+            --notes-file "$NOTES" \
+            --target "$GITHUB_SHA"
