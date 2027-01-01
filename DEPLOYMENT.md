@@ -10,7 +10,13 @@
 
 ## 0. Быстрая установка установщиком
 
-Загрузите файлы проекта на сервер в отдельную папку (без `node_modules`, `.next`, `.env`, `secrets`, `backups`) и выполните:
+Скачайте проект с GitHub и установите одной командой:
+
+```bash
+git clone --branch release --depth 1 https://github.com/bgkv44/aegis-vault.git && cd aegis-vault && sudo bash install.sh
+```
+
+Если файлы проекта уже на сервере в отдельной папке (без `node_modules`, `.next`, `.env`, `secrets`, `backups`), выполните в ней:
 
 ```bash
 sudo bash install.sh

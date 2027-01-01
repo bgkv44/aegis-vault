@@ -12,7 +12,13 @@ Docker Desktop запустится автоматически, если он у
 
 ## Установка на Linux-сервер (домен и HTTPS)
 
-Загрузите папку релиза на сервер (без `node_modules`, `.next`, `.env`, `secrets`, `backups`) и выполните одну команду:
+Скачайте проект с GitHub и установите одной командой:
+
+```bash
+git clone --branch release --depth 1 https://github.com/bgkv44/aegis-vault.git && cd aegis-vault && sudo bash install.sh
+```
+
+Если архив уже распакован на сервере, выполните в его папке:
 
 ```bash
 sudo bash install.sh

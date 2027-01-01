@@ -57,7 +57,13 @@ npm run test:e2e:cross-browser  # доверенные устройства в F
 
 ## Быстрый старт (production, Docker)
 
-Загрузите папку проекта на Linux-сервер с направленной на него A/AAAA-записью домена и выполните одну команду:
+Скачайте проект с GitHub и установите одной командой на Linux-сервере:
+
+```bash
+git clone --branch release --depth 1 https://github.com/bgkv44/aegis-vault.git && cd aegis-vault && sudo bash install.sh
+```
+
+Если папка проекта уже на сервере, выполните в ней:
 
 ```bash
 sudo bash install.sh
