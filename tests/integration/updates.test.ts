@@ -104,12 +104,13 @@ describe("admin updates API", () => {
     await writeFile(path.join(dir, "helper.json"), '{"installed":true}\n');
     await getRedis().del(`aegis:rl:admin:reauth:${adminId}`);
 
-    const created = await readResponse<{ request: { state: string; target: string }; requestPending: boolean }>(
+    const created = await readResponse<{ request: { state: string; target: string; logs: string[] }; requestPending: boolean }>(
       await adminUpdatesPost(apiRequest("/api/admin/updates", { method: "POST", headers: adminHeaders, body: { adminPassword: TEST_LOGIN_PASSWORD } })),
     );
     expect(created.status).toBe(200);
     expect(created.body.request.state).toBe("requested");
     expect(created.body.request.target).toBe("v99.0.0");
+    expect(created.body.request.logs).toEqual([]);
     expect(created.body.requestPending).toBe(true);
 
     const request = JSON.parse(await readFile(path.join(dir, "request.json"), "utf8")) as Record<string, unknown>;
@@ -133,6 +134,37 @@ describe("admin updates API", () => {
     expect(status.status).toBe(200);
     expect(status.body.requestPending).toBe(true);
     expect(status.body.request.state).toBe("requested");
+  });
+
+  it("returns live update steps and logs from the server helper", async () => {
+    const longLine = `10:00:05 ${'Сборка контейнеров '.repeat(40)}`;
+    await writeFile(
+      path.join(dir, "status.json"),
+      JSON.stringify({
+        id: "req-1",
+        state: "running",
+        target: "v99.0.0",
+        fromVersion: APP_VERSION,
+        toVersion: "99.0.0",
+        step: "starting",
+        error: "",
+        logs: ["10:00:00 Скачивание релиза v99.0.0...", 42, "", "10:00:01 Архив скачан.", longLine],
+        updatedAt: "2027-01-02T10:00:05Z",
+      }),
+    );
+
+    const response = await readResponse<{ request: { state: string; step: string; logs: string[] }; requestPending: boolean }>(
+      await adminUpdatesGet(apiRequest("/api/admin/updates", { headers: adminHeaders })),
+    );
+    expect(response.status).toBe(200);
+    expect(response.body.requestPending).toBe(true);
+    expect(response.body.request.state).toBe("running");
+    expect(response.body.request.step).toBe("starting");
+    expect(response.body.request.logs).toEqual([
+      "10:00:00 Скачивание релиза v99.0.0...",
+      "10:00:01 Архив скачан.",
+      longLine.trim().slice(0, 300),
+    ]);
   });
 
   it("rejects cross-origin update requests", async () => {

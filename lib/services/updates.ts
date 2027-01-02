@@ -21,6 +21,7 @@ export type UpdateRequestState = {
   target: string;
   step: string | null;
   error: string | null;
+  logs: string[];
   requestedAt: string | null;
   updatedAt: string | null;
 };
@@ -53,6 +54,8 @@ const CACHE_MS = 10 * 60 * 1000;
 const VERSION_TAG = /^v\d+\.\d+\.\d+$/;
 const MAX_RELEASES = 10;
 const MAX_NOTES = 8000;
+const MAX_LOG_LINES = 120;
+const MAX_LOG_LINE_LENGTH = 300;
 
 let cache: { key: string; expiresAt: number; releases: UpdateRelease[] } | null = null;
 
@@ -140,6 +143,14 @@ function stringField(value: unknown, max = 200): string | null {
   return typeof value === "string" && value.trim() ? value.trim().slice(0, max) : null;
 }
 
+function logLines(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((line): line is string => typeof line === "string" && line.trim().length > 0)
+    .map((line) => line.trim().slice(0, MAX_LOG_LINE_LENGTH))
+    .slice(-MAX_LOG_LINES);
+}
+
 async function readHelperInstalled(): Promise<boolean> {
   const helper = await readJsonFile(path.join(updatesDir(), "helper.json"));
   return helper?.installed === true;
@@ -155,6 +166,7 @@ async function readUpdateRequest(): Promise<UpdateRequestState | null> {
       target: pending.target,
       step: null,
       error: null,
+      logs: [],
       requestedAt: stringField(pending.requestedAt, 64),
       updatedAt: stringField(pending.requestedAt, 64),
     };
@@ -171,6 +183,7 @@ async function readUpdateRequest(): Promise<UpdateRequestState | null> {
     target,
     step: stringField(status.step, 200),
     error: stringField(status.error, 500),
+    logs: logLines(status.logs),
     requestedAt: stringField(status.requestedAt, 64),
     updatedAt: stringField(status.updatedAt, 64),
   };

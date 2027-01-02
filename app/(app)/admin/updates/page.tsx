@@ -6,6 +6,7 @@ import { toast } from "sonner";
 import {
   AlertTriangle,
   CheckCircle2,
+  Circle,
   Download,
   ExternalLink,
   Info,
@@ -16,6 +17,7 @@ import {
 } from "lucide-react";
 import { PageHeader } from "@/components/layout/page-header";
 import { ReauthDialog } from "@/components/admin/reauth-dialog";
+import { UpdateConsole } from "@/components/admin/update-console";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -38,6 +40,7 @@ type UpdateRequestState = {
   target: string;
   step: string | null;
   error: string | null;
+  logs: string[];
   requestedAt: string | null;
   updatedAt: string | null;
 };
@@ -91,12 +94,31 @@ function ReleaseBody({ body }: { body: string }) {
   );
 }
 
+const UPDATE_STEPS = [
+  { key: "checking", label: "Проверка версии и окружения" },
+  { key: "downloading", label: "Скачивание релиза и проверка SHA256" },
+  { key: "extracting", label: "Распаковка и проверка архива" },
+  { key: "backup", label: "Резервная копия файлов" },
+  { key: "installing", label: "Установка новых файлов" },
+  { key: "starting", label: "Сборка и запуск контейнеров" },
+  { key: "verifying", label: "Ожидание готовности приложения" },
+  { key: "verifying_https", label: "Проверка HTTPS" },
+  { key: "done", label: "Готово" },
+] as const;
+
+function stepLabel(step: string | null): string {
+  return UPDATE_STEPS.find((stage) => stage.key === step)?.label ?? "подготовка";
+}
+
 function RequestStateCard({ request, restarting, currentVersion }: { request: UpdateRequestState; restarting: boolean; currentVersion: string }) {
+  const pending = request.state === "requested" || request.state === "running";
+  const currentIndex =
+    request.state === "done" ? UPDATE_STEPS.length - 1 : UPDATE_STEPS.findIndex((stage) => stage.key === request.step);
   const label =
     request.state === "requested"
       ? "Запрос отправлен. Ожидаем системный обработчик обновлений…"
       : request.state === "running"
-        ? `Выполняется обновление: ${request.step ?? "подготовка"}…`
+        ? `Обновление до ${request.target}: ${stepLabel(request.step)}…`
         : request.state === "done"
           ? `Обновление установлено. Текущая версия: ${currentVersion}`
           : `Ошибка обновления: ${request.error ?? "неизвестная ошибка"}`;
@@ -106,20 +128,60 @@ function RequestStateCard({ request, restarting, currentVersion }: { request: Up
       : request.state === "done"
         ? "border-[color-mix(in_srgb,var(--success)_30%,transparent)] bg-[color-mix(in_srgb,var(--success)_10%,transparent)] text-[var(--success)]"
         : "border-primary/30 bg-primary/5 text-foreground";
-  const pending = request.state === "requested" || request.state === "running";
   return (
-    <div className={`flex items-start gap-3 rounded-2xl border px-4 py-3.5 text-sm ${tone}`} role="status">
-      {pending || restarting ? (
-        <Loader2 className="mt-0.5 size-4 shrink-0 animate-spin" />
-      ) : request.state === "done" ? (
-        <CheckCircle2 className="mt-0.5 size-4 shrink-0" />
-      ) : (
-        <AlertTriangle className="mt-0.5 size-4 shrink-0" />
-      )}
-      <div className="min-w-0 space-y-1">
-        <p className="font-semibold">{label}</p>
-        {restarting ? <p className="text-xs opacity-80">Панель перезапускается. Подождите, страница обновится автоматически.</p> : null}
-        {request.target ? <p className="font-mono text-[11px] opacity-80">Цель: {request.target}</p> : null}
+    <div className="overflow-hidden rounded-2xl border border-border/70 bg-card shadow-[var(--shadow-soft)]">
+      <div className={`flex items-start gap-3 border-b border-border/60 px-4 py-3.5 text-sm ${tone}`} role="status">
+        {pending || restarting ? (
+          <Loader2 className="mt-0.5 size-4 shrink-0 animate-spin" />
+        ) : request.state === "done" ? (
+          <CheckCircle2 className="mt-0.5 size-4 shrink-0" />
+        ) : (
+          <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+        )}
+        <div className="min-w-0 space-y-1">
+          <p className="font-semibold">{label}</p>
+          {restarting ? <p className="text-xs opacity-80">Панель перезапускается. Подождите, страница обновится автоматически.</p> : null}
+          {request.target ? <p className="font-mono text-[11px] opacity-80">Цель: {request.target}</p> : null}
+        </div>
+      </div>
+
+      {request.state !== "requested" ? (
+        <ol className="grid gap-1.5 px-4 py-3 text-xs sm:grid-cols-2" aria-label="Этапы обновления">
+          {UPDATE_STEPS.map((stage, index) => {
+            const finished = request.state === "done" || (currentIndex > -1 && index < currentIndex);
+            const active = request.state === "running" && index === currentIndex;
+            const failed = request.state === "failed" && index === Math.max(currentIndex, 0);
+            return (
+              <li
+                key={stage.key}
+                className={
+                  failed
+                    ? "flex items-center gap-2 text-destructive"
+                    : active
+                      ? "flex items-center gap-2 font-semibold text-foreground"
+                      : finished
+                        ? "flex items-center gap-2 text-muted-foreground"
+                        : "flex items-center gap-2 text-muted-foreground/60"
+                }
+              >
+                {failed ? (
+                  <AlertTriangle className="size-3.5 shrink-0" />
+                ) : active ? (
+                  <Loader2 className="size-3.5 shrink-0 animate-spin" />
+                ) : finished ? (
+                  <CheckCircle2 className="size-3.5 shrink-0 text-[var(--success)]" />
+                ) : (
+                  <Circle className="size-3.5 shrink-0" />
+                )}
+                <span>{stage.label}</span>
+              </li>
+            );
+          })}
+        </ol>
+      ) : null}
+
+      <div className="px-4 pb-4">
+        <UpdateConsole logs={request.logs ?? []} pending={pending} target={request.target} />
       </div>
     </div>
   );
@@ -170,7 +232,7 @@ export default function AdminUpdatesPage() {
       } catch {
         if (active) setRestarting(true);
       }
-    }, 4000);
+    }, 2000);
     return () => {
       active = false;
       window.clearInterval(timer);

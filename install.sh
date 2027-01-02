@@ -907,6 +907,29 @@ current_app_version() {
   printf '%s' "${value:-unknown}"
 }
 
+update_log() {
+  [ -n "$UPDATES_DIR" ] || return 0
+  mkdir -p "$UPDATES_DIR" 2>/dev/null || return 0
+  printf '%s %s\n' "$(date -u +%H:%M:%S)" "$1" >> "$UPDATES_DIR/update.log" 2>/dev/null || true
+}
+
+update_logs_json() {
+  local file="$UPDATES_DIR/update.log"
+  local out="[" first=1 line
+  if [ -f "$file" ]; then
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      if [ "$first" -eq 1 ]; then
+        first=0
+      else
+        out="$out,"
+      fi
+      out="$out\"$(json_escape "$line")\""
+    done < <(tail -n 120 "$file" 2>/dev/null || true)
+  fi
+  printf '%s]' "$out"
+}
+
 write_update_status() {
   local state="$1"
   local step="${2:-}"
@@ -914,13 +937,14 @@ write_update_status() {
   [ -n "$UPDATES_DIR" ] || return 0
   mkdir -p "$UPDATES_DIR" 2>/dev/null || return 0
   local tmp="$UPDATES_DIR/.status.$$"
-  local now esc_step esc_error
+  local now esc_step esc_error logs_json
   now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   esc_step="$(json_escape "$step")"
   esc_error="$(json_escape "$error")"
+  logs_json="$(update_logs_json)"
   {
-    printf '{"id":"%s","state":"%s","target":"%s","fromVersion":"%s","toVersion":"%s","step":"%s","error":"%s","updatedAt":"%s"}\n' \
-      "$(json_escape "$UPDATE_REQUEST_ID")" "$state" "$UPDATE_TARGET" "$UPDATE_FROM_VERSION" "$UPDATE_TO_VERSION" "$esc_step" "$esc_error" "$now"
+    printf '{"id":"%s","state":"%s","target":"%s","fromVersion":"%s","toVersion":"%s","step":"%s","error":"%s","logs":%s,"updatedAt":"%s"}\n' \
+      "$(json_escape "$UPDATE_REQUEST_ID")" "$state" "$UPDATE_TARGET" "$UPDATE_FROM_VERSION" "$UPDATE_TO_VERSION" "$esc_step" "$esc_error" "$logs_json" "$now"
   } > "$tmp" 2>/dev/null || return 0
   chmod 644 "$tmp" 2>/dev/null || true
   mv -f "$tmp" "$UPDATES_DIR/status.json" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
@@ -974,6 +998,7 @@ update_abort() {
   UPDATE_ACTIVE=0
   set +e
   printf '[aegis] ERROR: %s\n' "$message" >&2
+  update_log "Ошибка: $message"
   if [ "$UPDATE_FILES_REPLACED" -eq 1 ] && [ -n "$UPDATE_BACKUP_DIR" ] && [ -d "$UPDATE_BACKUP_DIR" ]; then
     log "Restoring previous files from backup..."
     if [ "${#UPDATE_ENTRIES[@]}" -gt 0 ]; then
@@ -1012,8 +1037,11 @@ perform_release_update() {
   [ -n "$UPDATE_FROM_VERSION" ] || UPDATE_FROM_VERSION="unknown"
   UPDATE_ACTIVE=1
   ensure_updates_dir
+  rm -f "$UPDATES_DIR/update.log" 2>/dev/null || true
+  update_log "Запуск обновления: ${UPDATE_FROM_VERSION} -> ${UPDATE_TO_VERSION} (${target})"
   write_update_status running "checking"
   log "Updating Aegis Vault: ${UPDATE_FROM_VERSION} -> ${UPDATE_TO_VERSION} (${target})"
+  update_log "Проверка окружения и инструментов..."
   if [ "$UPDATE_FROM_VERSION" = "$UPDATE_TO_VERSION" ]; then
     log "Version ${UPDATE_TO_VERSION} is already installed. Reinstalling the same release."
   fi
@@ -1033,6 +1061,7 @@ perform_release_update() {
   local asset="AegisVault-${UPDATE_TO_VERSION}.zip"
   local base="https://github.com/${GITHUB_REPO}/releases/download/${target}"
   UPDATE_TMP_DIR="$(mktemp -d)"
+  update_log "Скачивание релиза ${asset} с GitHub..."
   write_update_status running "downloading"
   if ! curl -fsSL --max-time 180 -o "$UPDATE_TMP_DIR/$asset" "${base}/${asset}"; then
     update_abort "Could not download release asset ${asset}." "downloading"
@@ -1051,9 +1080,11 @@ perform_release_update() {
   if [ "$actual" != "$expected" ]; then
     update_abort "Checksum mismatch for ${asset}. Update cancelled." "downloading"
   fi
+  update_log "Архив скачан, контрольная сумма SHA256 совпала."
   if unzip -Z1 "$UPDATE_TMP_DIR/$asset" 2>/dev/null | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
     update_abort "Release archive contains unsafe paths." "extracting"
   fi
+  update_log "Распаковка архива ${asset}..."
   write_update_status running "extracting"
   mkdir -p "$UPDATE_TMP_DIR/extract"
   if ! unzip -q "$UPDATE_TMP_DIR/$asset" -d "$UPDATE_TMP_DIR/extract"; then
@@ -1068,7 +1099,9 @@ perform_release_update() {
   if [ "$new_version" != "$UPDATE_TO_VERSION" ]; then
     update_abort "Release version mismatch: archive has ${new_version}, expected ${UPDATE_TO_VERSION}." "extracting"
   fi
+  update_log "Архив проверен: версия ${UPDATE_TO_VERSION}."
 
+  update_log "Сохранение резервной копии текущих файлов..."
   write_update_status running "backup"
   UPDATE_BACKUP_DIR="$SCRIPT_DIR/.update-backup-$(date +%Y%m%d-%H%M%S)-$$"
   mkdir -p "$UPDATE_BACKUP_DIR"
@@ -1085,6 +1118,7 @@ perform_release_update() {
     fi
   done < <(find "$new_root" -mindepth 1 -maxdepth 1 -print0)
 
+  update_log "Установка новых файлов..."
   write_update_status running "installing"
   for item in "${UPDATE_ENTRIES[@]}"; do
     rm -rf "$SCRIPT_DIR/$item"
@@ -1102,20 +1136,28 @@ perform_release_update() {
   if ! compose config --quiet; then
     update_abort "Docker Compose rejected the new configuration." "installing"
   fi
+  update_log "Конфигурация Docker Compose проверена."
   write_update_status running "starting"
+  update_log "Подготовка памяти (swap) и сборка контейнеров..."
   ensure_swap
+  update_log "Сборка и запуск контейнеров. Это может занять несколько минут..."
   if ! compose up -d --build; then
     update_abort "Could not build and start containers." "starting"
   fi
   write_update_status running "verifying"
+  update_log "Контейнеры запущены. Ожидание готовности приложения..."
   if ! wait_update_app_healthy; then
     update_abort "The updated application did not become healthy." "verifying"
   fi
+  update_log "Приложение готово к работе."
   write_update_status running "verifying_https"
+  update_log "Проверка HTTPS..."
   if wait_https_ready; then
     HTTPS_READY=1
+    update_log "HTTPS работает."
   else
     HTTPS_READY=0
+    update_log "HTTPS пока не готов. Нужна команда: sudo bash install.sh --retry-cert"
     print_tls_help
     log "Update installed, but HTTPS is not ready yet. Run: sudo bash install.sh --retry-cert"
   fi
@@ -1126,6 +1168,7 @@ perform_release_update() {
     rm -rf "$UPDATE_TMP_DIR"
     UPDATE_TMP_DIR=""
   fi
+  update_log "Обновление установлено: версия ${UPDATE_TO_VERSION}."
   write_update_status done "done"
   UPDATE_ACTIVE=0
   log "Aegis Vault updated to ${UPDATE_TO_VERSION}."
