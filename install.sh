@@ -533,6 +533,71 @@ compose() {
   docker compose -f docker-compose.yml "$@"
 }
 
+ensure_swap() {
+  if [ "${AEGIS_SKIP_SWAP:-0}" = "1" ]; then return 0; fi
+  [ "$(uname -s)" = "Linux" ] || return 0
+  [ -f /proc/meminfo ] || return 0
+  if [ "$(id -u)" -ne 0 ]; then
+    warn "Swap was not checked: root rights are required to add swap."
+    return 0
+  fi
+
+  local mem_kb swap_kb total_kb avail_mb size_mb swapfile
+  mem_kb="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
+  swap_kb="$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
+  total_kb=$((mem_kb + swap_kb))
+  # The Docker build needs about 2 GB of memory. Add swap when RAM plus
+  # existing swap is below 4 GB, so the build does not get killed by OOM.
+  if [ "$total_kb" -ge 4194304 ]; then return 0; fi
+
+  swapfile="/swapfile"
+  if swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$swapfile"; then
+    return 0
+  fi
+
+  avail_mb="$(df -Pm / 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)"
+  avail_mb="${avail_mb:-0}"
+  size_mb=4096
+  if [ "$avail_mb" -lt 6144 ]; then
+    size_mb=2048
+  fi
+  if [ "$avail_mb" -lt $((size_mb + 1024)) ]; then
+    size_mb=1024
+  fi
+  if [ "$avail_mb" -lt 2048 ]; then
+    warn "Not enough free disk space to add swap (${avail_mb} MB free). The build can fail with out-of-memory on this server."
+    return 0
+  fi
+
+  if [ -e "$swapfile" ]; then
+    if swapon "$swapfile" 2>/dev/null; then
+      log "Swap is enabled: $swapfile"
+    else
+      warn "Could not enable existing swap file $swapfile. Continuing without it."
+    fi
+    return 0
+  fi
+
+  log "Low memory detected. Adding ${size_mb} MB swap file for the Docker build..."
+  if ! fallocate -l "${size_mb}M" "$swapfile" 2>/dev/null; then
+    if ! dd if=/dev/zero of="$swapfile" bs=1M count="$size_mb" status=none 2>/dev/null; then
+      rm -f "$swapfile"
+      warn "Could not create swap file. Continuing without swap."
+      return 0
+    fi
+  fi
+  chmod 600 "$swapfile"
+  if ! mkswap "$swapfile" >/dev/null 2>&1 || ! swapon "$swapfile"; then
+    rm -f "$swapfile"
+    warn "Could not enable swap. Continuing without swap."
+    return 0
+  fi
+  if ! grep -qE "^[[:space:]]*$swapfile[[:space:]]" /etc/fstab 2>/dev/null; then
+    printf '%s none swap sw 0 0\n' "$swapfile" >> /etc/fstab 2>/dev/null || true
+  fi
+  log "Swap is enabled: $swapfile"
+}
+
 check_dns() {
   if [ "$SKIP_DNS_CHECK" -eq 1 ]; then return 0; fi
   local ips=""
@@ -638,6 +703,7 @@ start_stack() {
   log "Validating Docker Compose configuration..."
   compose config --quiet || die "Docker Compose rejected the configuration."
 
+  ensure_swap
   log "Building and starting containers (the first run can take several minutes)..."
   if ! compose up -d --build; then
     compose logs --tail=50 app caddy 2>/dev/null || true
@@ -1037,6 +1103,7 @@ perform_release_update() {
     update_abort "Docker Compose rejected the new configuration." "installing"
   fi
   write_update_status running "starting"
+  ensure_swap
   if ! compose up -d --build; then
     update_abort "Could not build and start containers." "starting"
   fi

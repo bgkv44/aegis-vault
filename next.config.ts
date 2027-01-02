@@ -1,12 +1,18 @@
 import type { NextConfig } from "next";
 
 const isProd = process.env.NODE_ENV === "production";
+// Docker builds set this to skip the in-build type check (CI runs tsc).
+const skipTypecheck = process.env.SKIP_TYPECHECK === "1";
 
 const nextConfig: NextConfig = {
   output: "standalone",
   reactStrictMode: true,
   poweredByHeader: false,
   serverExternalPackages: ["@node-rs/argon2", "ioredis", "postgres"],
+  experimental: {
+    webpackMemoryOptimizations: true,
+  },
+  ...(skipTypecheck ? { typescript: { ignoreBuildErrors: true } } : {}),
   async headers() {
     return [
       {

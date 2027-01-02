@@ -21,7 +21,12 @@ ENV NODE_ENV=production \
     REDIS_URL=redis://127.0.0.1:6379/0
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
-RUN npm run build
+# Build with webpack (lower memory than Turbopack) and a fixed heap size.
+# Types are checked in CI, so the build skips the extra tsc pass.
+# A small server also needs swap; install.sh adds it automatically.
+ENV NODE_OPTIONS="--max-old-space-size=2048" \
+    SKIP_TYPECHECK=1
+RUN npm run build -- --webpack
 
 # ---------- runtime ----------
 FROM node:22-bookworm-slim AS runner
