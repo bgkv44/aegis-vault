@@ -2,8 +2,16 @@
 
 import * as React from "react";
 import { toast } from "sonner";
-import { AlertTriangle, DatabaseBackup, Download, History, RefreshCw, RotateCcw, Upload } from "lucide-react";
+import { AlertTriangle, ArrowRightLeft, DatabaseBackup, Download, History, Loader2, RefreshCw, RotateCcw, Upload } from "lucide-react";
 import { PageHeader } from "@/components/layout/page-header";
+import { Input, Label } from "@/components/ui/input";
+import { useVault } from "@/components/vault/vault-provider";
+import {
+  migrateUserBackup,
+  type FullBackupPayload,
+  type MasterEnvelopeInput,
+  type UserBackupPayload,
+} from "@/lib/crypto/user-backup-migrate";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -54,6 +62,124 @@ export default function UserBackupPage() {
     restoredTables: number;
     safetyBackup?: string;
   } | null>(null);
+  const vault = useVault();
+  const [migrationUserFile, setMigrationUserFile] = React.useState<{ name: string; backup: UserBackupPayload } | null>(null);
+  const [migrationFullFile, setMigrationFullFile] = React.useState<{ name: string; backup: FullBackupPayload } | null>(null);
+  const [oldMasterPassword, setOldMasterPassword] = React.useState("");
+  const [currentMasterPassword, setCurrentMasterPassword] = React.useState("");
+  const [migrationLoginPassword, setMigrationLoginPassword] = React.useState("");
+  const [migrating, setMigrating] = React.useState(false);
+  const [migrationError, setMigrationError] = React.useState<string | null>(null);
+  const [migrationDone, setMigrationDone] = React.useState<string | null>(null);
+  const migrationUserInputRef = React.useRef<HTMLInputElement>(null);
+  const migrationFullInputRef = React.useRef<HTMLInputElement>(null);
+
+  const handleMigrationUserFile = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    setMigrationError(null);
+    setMigrationDone(null);
+    try {
+      const parsed = JSON.parse(await file.text()) as Partial<UserBackupPayload>;
+      if (
+        !parsed ||
+        parsed.format !== "aegis-vault-user-backup" ||
+        parsed.version !== 1 ||
+        typeof parsed.ownerId !== "string" ||
+        !parsed.tables ||
+        typeof parsed.tables !== "object" ||
+        Array.isArray(parsed.tables)
+      ) {
+        throw new Error("bad-backup");
+      }
+      setMigrationUserFile({ name: file.name, backup: parsed as UserBackupPayload });
+    } catch {
+      setMigrationError("Файл не является корректной копией пользователя Aegis Vault");
+    }
+  };
+
+  const handleMigrationFullFile = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    setMigrationError(null);
+    setMigrationDone(null);
+    try {
+      const parsed = JSON.parse(await file.text()) as Partial<FullBackupPayload>;
+      if (
+        !parsed ||
+        parsed.format !== "aegis-vault-backup" ||
+        parsed.version !== 1 ||
+        !parsed.tables ||
+        typeof parsed.tables !== "object" ||
+        Array.isArray(parsed.tables)
+      ) {
+        throw new Error("bad-backup");
+      }
+      setMigrationFullFile({ name: file.name, backup: parsed as FullBackupPayload });
+    } catch {
+      setMigrationError("Файл не является полной копией старой базы Aegis Vault");
+    }
+  };
+
+  const handleMigrationSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setMigrationError(null);
+    setMigrationDone(null);
+    if (!migrationUserFile) {
+      setMigrationError("Выберите копию пользователя (aegis-vault-user-backup-*.json)");
+      return;
+    }
+    const sameOwner = migrationUserFile.backup.ownerId === vault.user.id;
+    if (!sameOwner && !migrationFullFile) {
+      setMigrationError("Для копии из другой базы нужна ещё полная копия старой базы (aegis-vault-backup-*.json)");
+      return;
+    }
+    if (!sameOwner && !oldMasterPassword) {
+      setMigrationError("Введите пароль старого хранилища (мастер-пароль, которым была зашифрована старая база)");
+      return;
+    }
+    if (!currentMasterPassword) {
+      setMigrationError("Введите мастер-пароль текущего аккаунта");
+      return;
+    }
+    if (!migrationLoginPassword) {
+      setMigrationError("Введите пароль входа текущего аккаунта");
+      return;
+    }
+    setMigrating(true);
+    try {
+      const envelopes = await apiFetch<{ vaultId: string; master: MasterEnvelopeInput }>("/api/vault/envelopes");
+      const migrated = await migrateUserBackup({
+        userBackup: migrationUserFile.backup,
+        oldFullBackup: migrationFullFile?.backup ?? null,
+        oldMasterPassword,
+        currentUserId: vault.user.id,
+        currentVaultId: envelopes.vaultId,
+        currentMasterEnvelope: envelopes.master,
+        currentMasterPassword,
+      });
+      const result = await apiFetch<{ rowCount: number; restoredTables: string[]; safetyBackup?: string }>(
+        "/api/vault/backups/restore",
+        { method: "POST", body: { loginPassword: migrationLoginPassword, backup: migrated } },
+      );
+      setOldMasterPassword("");
+      setCurrentMasterPassword("");
+      setMigrationLoginPassword("");
+      setMigrationDone(`Данные перенесены в ваш аккаунт: строк — ${result.rowCount}.`);
+      toast.success("Данные из другой базы перенесены в ваш аккаунт");
+      await load(true);
+    } catch (err) {
+      if (err instanceof ApiClientError && err.status === 401) {
+        window.location.assign("/login?expired=1");
+        return;
+      }
+      setMigrationError(errorMessage(err));
+    } finally {
+      setMigrating(false);
+    }
+  };
 
   const load = React.useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
@@ -233,6 +359,102 @@ export default function UserBackupPage() {
               <AlertTriangle className="mt-0.5 size-4 shrink-0" /> {fileError}
             </p>
           ) : null}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <div className="flex items-center gap-3">
+            <span className="flex size-10 items-center justify-center rounded-xl bg-secondary text-primary">
+              <ArrowRightLeft className="size-5" />
+            </span>
+            <div>
+              <CardTitle>Перенести данные из другой базы или аккаунта</CardTitle>
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                Записи старой копии расшифровываются в браузере паролем старого хранилища и заново шифруются ключом
+                вашего аккаунта. Пароли никуда не отправляются.
+              </p>
+            </div>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-4 pt-1">
+          <form className="space-y-3" onSubmit={(event) => void handleMigrationSubmit(event)}>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <Label>Копия пользователя (aegis-vault-user-backup-*.json)</Label>
+                <input ref={migrationUserInputRef} type="file" accept="application/json,.json" className="hidden" onChange={(event) => void handleMigrationUserFile(event)} />
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button type="button" variant="outline" size="sm" onClick={() => migrationUserInputRef.current?.click()}>
+                    <Upload /> Выбрать файл
+                  </Button>
+                  <span className="min-w-0 truncate font-mono text-xs text-muted-foreground">{migrationUserFile?.name ?? "файл не выбран"}</span>
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                <Label>Полная копия старой базы (aegis-vault-backup-*.json)</Label>
+                <input ref={migrationFullInputRef} type="file" accept="application/json,.json" className="hidden" onChange={(event) => void handleMigrationFullFile(event)} />
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button type="button" variant="outline" size="sm" onClick={() => migrationFullInputRef.current?.click()}>
+                    <Upload /> Выбрать файл
+                  </Button>
+                  <span className="min-w-0 truncate font-mono text-xs text-muted-foreground">
+                    {migrationFullFile?.name ?? "нужна только для копии из другой базы"}
+                  </span>
+                </div>
+              </div>
+            </div>
+            <div className="grid gap-3 sm:grid-cols-3">
+              <div className="space-y-1.5">
+                <Label htmlFor="migration-old-password">Пароль старого хранилища</Label>
+                <Input
+                  id="migration-old-password"
+                  type="password"
+                  autoComplete="off"
+                  value={oldMasterPassword}
+                  onChange={(event) => setOldMasterPassword(event.target.value)}
+                  placeholder="Мастер-пароль старой базы"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="migration-current-master">Мастер-пароль текущего аккаунта</Label>
+                <Input
+                  id="migration-current-master"
+                  type="password"
+                  autoComplete="off"
+                  value={currentMasterPassword}
+                  onChange={(event) => setCurrentMasterPassword(event.target.value)}
+                  placeholder="Ключ шифрования вашего хранилища"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="migration-login-password">Пароль входа текущего аккаунта</Label>
+                <Input
+                  id="migration-login-password"
+                  type="password"
+                  autoComplete="off"
+                  value={migrationLoginPassword}
+                  onChange={(event) => setMigrationLoginPassword(event.target.value)}
+                  placeholder="Подтверждение восстановления"
+                />
+              </div>
+            </div>
+            {migrationError ? (
+              <p className="flex items-start gap-2 text-sm font-medium text-destructive" role="alert">
+                <AlertTriangle className="mt-0.5 size-4 shrink-0" /> {migrationError}
+              </p>
+            ) : null}
+            {migrationDone ? (
+              <p className="text-sm font-medium text-[var(--success)]">{migrationDone}</p>
+            ) : null}
+            <p className="text-xs text-muted-foreground">
+              Внимание: данные вашего хранилища будут заменены содержимым копии. Перед этим сервер сохранит страховочную
+              копию. Пароль входа проверяется на сервере, не более 5 попыток за 5 минут.
+            </p>
+            <Button type="submit" disabled={migrating}>
+              {migrating ? <Loader2 className="animate-spin" /> : <ArrowRightLeft />}
+              Перенести данные
+            </Button>
+          </form>
         </CardContent>
       </Card>
 

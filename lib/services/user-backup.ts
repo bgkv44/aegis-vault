@@ -512,6 +512,28 @@ export async function restoreUploadedUserBackup(params: {
   });
 }
 
+/** Administrator restores a user backup into a chosen account after admin re-authentication. */
+export async function adminRestoreUploadedUserBackup(params: {
+  userId: string;
+  actorId: string;
+  backup: UserDatabaseBackup;
+  headers: Headers;
+}): Promise<{ restoredTables: string[]; rowCount: number; safetyBackup: string; source: string }> {
+  const found = await getSql()<Array<{ id: string }>>`select id from "user" where id = ${params.userId} limit 1`;
+  if (found.length === 0) throw Errors.notFound("Пользователь не найден");
+  const validated = await validateUserBackup(params.userId, params.backup);
+  const safety = await storeUserBackup(params.userId);
+  const result = await applyUserBackup(params.userId, validated);
+  await auditFromRequest(params.headers, {
+    userId: params.userId,
+    actorId: params.actorId,
+    action: "user.backup_restored",
+    entityType: "vault",
+    metadata: { count: result.rowCount, source: "admin-uploaded", safetyBackup: safety.name },
+  });
+  return { ...result, safetyBackup: safety.name, source: "admin-uploaded" };
+}
+
 export async function recordUserBackupCreated(params: {
   userId: string;
   backup: UserStoredBackupInfo;

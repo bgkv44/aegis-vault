@@ -378,17 +378,22 @@ describe("security: data at rest and secret leakage", () => {
       expect(parsed.tables.two_factor?.[0]?.secret).toBe(TWO_FACTOR_SECRET_MARKER);
       expect(JSON.stringify(parsed.tables.account)).toContain("$argon2");
 
-      // A legacy backup that contains the session table is rejected before any write.
+      // A legacy backup that contains ephemeral login tables restores, but those tables are dropped.
       const legacy = { ...parsed, tables: { ...parsed.tables, session: [{ id: "legacy", token: "LEAKED-TOKEN" }] } };
-      const rejected = await adminBackupRestoreRoute(
+      const restoredLegacy = await adminBackupRestoreRoute(
         apiRequest("/api/admin/backup/restore", {
           headers: adminHeaders,
           body: { adminPassword: TEST_LOGIN_PASSWORD, backup: legacy },
         }),
       );
-      expect(rejected.status).toBe(400);
-      const rejectedBody = await readResponse(rejected);
-      expect(errorCode(rejectedBody.body)).toBe("BAD_REQUEST");
+      expect(restoredLegacy.status).toBe(200);
+      const sessionRows = (await getDb().execute(sql`select id, token from "session"`)) as unknown as Array<{
+        id: string;
+        token: string;
+      }>;
+      expect(sessionRows).toHaveLength(0);
+      const restoredUsers = (await getDb().execute(sql`select id from "user"`)) as unknown as Array<{ id: string }>;
+      expect(restoredUsers.length).toBeGreaterThanOrEqual(3);
     } finally {
       // Cleanup the test backup file so it does not stay in the project folder.
       await unlink(diskPath).catch(() => undefined);

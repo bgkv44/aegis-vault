@@ -125,9 +125,10 @@ function validateDatabaseBackup(value: unknown): DatabaseBackup {
     throw Errors.badRequest("Файл не является корректной резервной копией");
   }
   if (hasExcludedTables(parsed.tables)) {
-    throw Errors.badRequest(
-      "Копия содержит сессионные токены или служебные данные входа и не принимается. Создайте новую копию.",
-    );
+    // Older backups may contain ephemeral login data. Never restore it: drop these tables,
+    // the restore still clears them so no old session or token survives.
+    for (const name of EXCLUDED_TABLES) delete parsed.tables[name];
+    console.warn("backup.restore_ephemeral_tables_dropped");
   }
   return parsed as DatabaseBackup;
 }

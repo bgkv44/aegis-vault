@@ -2,8 +2,15 @@
 
 import * as React from "react";
 import { toast } from "sonner";
-import { AlertTriangle, DatabaseBackup, Download, History, RefreshCw, RotateCcw, Upload } from "lucide-react";
+import { AlertTriangle, ArrowRightLeft, DatabaseBackup, Download, History, Loader2, RefreshCw, RotateCcw, Upload } from "lucide-react";
 import { PageHeader } from "@/components/layout/page-header";
+import { Input, Label } from "@/components/ui/input";
+import {
+  migrateUserBackup,
+  type FullBackupPayload,
+  type MasterEnvelopeInput,
+  type UserBackupPayload,
+} from "@/lib/crypto/user-backup-migrate";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -54,6 +61,99 @@ export default function AdminBackupPage() {
     restoredTables: number;
     safetyBackup?: string;
   } | null>(null);
+  const [users, setUsers] = React.useState<Array<{ id: string; username: string; status: string }>>([]);
+  const [targetUserId, setTargetUserId] = React.useState("");
+  const [mUserFile, setMUserFile] = React.useState<{ name: string; backup: UserBackupPayload } | null>(null);
+  const [mFullFile, setMFullFile] = React.useState<{ name: string; backup: FullBackupPayload } | null>(null);
+  const [mOldMaster, setMOldMaster] = React.useState("");
+  const [mTargetMaster, setMTargetMaster] = React.useState("");
+  const [mAdminPassword, setMAdminPassword] = React.useState("");
+  const [mBusy, setMBusy] = React.useState(false);
+  const [mError, setMError] = React.useState<string | null>(null);
+  const [mDone, setMDone] = React.useState<string | null>(null);
+  const mUserInputRef = React.useRef<HTMLInputElement>(null);
+  const mFullInputRef = React.useRef<HTMLInputElement>(null);
+
+  React.useEffect(() => {
+    void apiFetch<{ users: Array<{ id: string; username: string; status: string }> }>("/api/admin/users")
+      .then((result) => setUsers(result.users))
+      .catch(() => undefined);
+  }, []);
+
+  const handleMUserFile = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    setMError(null);
+    setMDone(null);
+    try {
+      const parsed = JSON.parse(await file.text()) as Partial<UserBackupPayload>;
+      if (parsed?.format !== "aegis-vault-user-backup" || parsed.version !== 1 || typeof parsed.ownerId !== "string" || !parsed.tables || typeof parsed.tables !== "object") {
+        throw new Error("bad");
+      }
+      setMUserFile({ name: file.name, backup: parsed as UserBackupPayload });
+    } catch {
+      setMError("Файл не является корректной копией пользователя Aegis Vault");
+    }
+  };
+
+  const handleMFullFile = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    setMError(null);
+    setMDone(null);
+    try {
+      const parsed = JSON.parse(await file.text()) as Partial<FullBackupPayload>;
+      if (parsed?.format !== "aegis-vault-backup" || parsed.version !== 1 || !parsed.tables || typeof parsed.tables !== "object") {
+        throw new Error("bad");
+      }
+      setMFullFile({ name: file.name, backup: parsed as FullBackupPayload });
+    } catch {
+      setMError("Файл не является полной копией старой базы Aegis Vault");
+    }
+  };
+
+  const handleAdminMigrate = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setMError(null);
+    setMDone(null);
+    if (!targetUserId) return setMError("Выберите аккаунт, в который восстанавливается копия");
+    if (!mUserFile) return setMError("Выберите копию пользователя (aegis-vault-user-backup-*.json)");
+    const sameOwner = mUserFile.backup.ownerId === targetUserId;
+    if (!sameOwner && !mFullFile) return setMError("Для копии из другой базы нужна полная копия старой базы (aegis-vault-backup-*.json)");
+    if (!sameOwner && !mOldMaster) return setMError("Введите пароль старого хранилища");
+    if (!mTargetMaster) return setMError("Введите мастер-пароль аккаунта, в который восстанавливается копия");
+    if (!mAdminPassword) return setMError("Введите пароль администратора");
+    setMBusy(true);
+    try {
+      const envelopes = await apiFetch<{ vaultId: string; master: MasterEnvelopeInput }>(
+        `/api/admin/users/${encodeURIComponent(targetUserId)}/vault-envelopes`,
+      );
+      const migrated = await migrateUserBackup({
+        userBackup: mUserFile.backup,
+        oldFullBackup: mFullFile?.backup ?? null,
+        oldMasterPassword: mOldMaster,
+        currentUserId: targetUserId,
+        currentVaultId: envelopes.vaultId,
+        currentMasterEnvelope: envelopes.master,
+        currentMasterPassword: mTargetMaster,
+      });
+      const result = await apiFetch<{ rowCount: number; restoredTables: string[]; safetyBackup?: string }>(
+        `/api/admin/users/${encodeURIComponent(targetUserId)}/backup/restore`,
+        { method: "POST", body: { adminPassword: mAdminPassword, backup: migrated } },
+      );
+      setMOldMaster("");
+      setMTargetMaster("");
+      setMAdminPassword("");
+      setMDone(`Копия восстановлена в выбранный аккаунт: строк — ${result.rowCount}.`);
+      toast.success("Копия пользователя восстановлена в аккаунт");
+    } catch (err) {
+      setMError(errorMessage(err));
+    } finally {
+      setMBusy(false);
+    }
+  };
 
   const load = React.useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
@@ -295,6 +395,96 @@ export default function AdminBackupPage() {
           </span>
         </div>
       ) : null}
+
+      <Card>
+        <CardHeader>
+          <div className="flex items-center gap-3">
+            <span className="flex size-10 items-center justify-center rounded-xl bg-secondary text-primary">
+              <ArrowRightLeft className="size-5" />
+            </span>
+            <div>
+              <CardTitle>Восстановить копию пользователя в аккаунт</CardTitle>
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                Перенос данных из копии пользователя (в том числе из старой базы или другого аккаунта) в выбранный аккаунт.
+                Старые записи расшифровываются в браузере паролем старого хранилища и заново шифруются ключом целевого
+                аккаунта; пароли на сервер не отправляются.
+              </p>
+            </div>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-4 pt-1">
+          <form className="space-y-3" onSubmit={(event) => void handleAdminMigrate(event)}>
+            <div className="grid gap-3 sm:grid-cols-3">
+              <div className="space-y-1.5">
+                <Label htmlFor="admin-migrate-target">Аккаунт получателя</Label>
+                <select
+                  id="admin-migrate-target"
+                  className="flex h-11 w-full rounded-lg border border-input bg-card/80 px-3 py-2 text-sm text-foreground shadow-sm focus-visible:border-ring focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30 sm:h-10"
+                  value={targetUserId}
+                  onChange={(event) => setTargetUserId(event.target.value)}
+                >
+                  <option value="">Выберите пользователя</option>
+                  {users.map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {item.username} ({item.status})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="space-y-1.5">
+                <Label>Копия пользователя (aegis-vault-user-backup-*.json)</Label>
+                <input ref={mUserInputRef} type="file" accept="application/json,.json" className="hidden" onChange={(event) => void handleMUserFile(event)} />
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button type="button" variant="outline" size="sm" onClick={() => mUserInputRef.current?.click()}>
+                    <Upload /> Выбрать файл
+                  </Button>
+                  <span className="min-w-0 truncate font-mono text-xs text-muted-foreground">{mUserFile?.name ?? "файл не выбран"}</span>
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                <Label>Полная копия старой базы (aegis-vault-backup-*.json)</Label>
+                <input ref={mFullInputRef} type="file" accept="application/json,.json" className="hidden" onChange={(event) => void handleMFullFile(event)} />
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button type="button" variant="outline" size="sm" onClick={() => mFullInputRef.current?.click()}>
+                    <Upload /> Выбрать файл
+                  </Button>
+                  <span className="min-w-0 truncate font-mono text-xs text-muted-foreground">
+                    {mFullFile?.name ?? "нужна только для копии из другой базы"}
+                  </span>
+                </div>
+              </div>
+            </div>
+            <div className="grid gap-3 sm:grid-cols-3">
+              <div className="space-y-1.5">
+                <Label htmlFor="admin-migrate-old">Пароль старого хранилища</Label>
+                <Input id="admin-migrate-old" type="password" autoComplete="off" value={mOldMaster} onChange={(event) => setMOldMaster(event.target.value)} placeholder="Мастер-пароль старой базы" />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="admin-migrate-target-master">Мастер-пароль аккаунта получателя</Label>
+                <Input id="admin-migrate-target-master" type="password" autoComplete="off" value={mTargetMaster} onChange={(event) => setMTargetMaster(event.target.value)} placeholder="Ключ шифрования целевого аккаунта" />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="admin-migrate-admin">Пароль администратора</Label>
+                <Input id="admin-migrate-admin" type="password" autoComplete="off" value={mAdminPassword} onChange={(event) => setMAdminPassword(event.target.value)} placeholder="Подтверждение действия" />
+              </div>
+            </div>
+            {mError ? (
+              <p className="flex items-start gap-2 text-sm font-medium text-destructive" role="alert">
+                <AlertTriangle className="mt-0.5 size-4 shrink-0" /> {mError}
+              </p>
+            ) : null}
+            {mDone ? <p className="text-sm font-medium text-[var(--success)]">{mDone}</p> : null}
+            <p className="text-xs text-muted-foreground">
+              Данные выбранного аккаунта будут заменены содержимым копии. Перед восстановлением сервер сохранит страховочную
+              копию его данных. Пароль администратора проверяется на сервере.
+            </p>
+            <Button type="submit" disabled={mBusy}>
+              {mBusy ? <Loader2 className="animate-spin" /> : <ArrowRightLeft />}
+              Восстановить в аккаунт
+            </Button>
+          </form>
+        </CardContent>
+      </Card>
 
       <Card>
         <CardHeader>

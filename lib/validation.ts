@@ -351,6 +351,13 @@ export const userBackupRestoreSchema = z
   })
   .strict();
 
+export const adminUserBackupRestoreSchema = z
+  .object({
+    adminPassword: z.string().min(1).max(256),
+    backup: userBackupPayloadSchema,
+  })
+  .strict();
+
 export const paginationSchema = z.object({
   page: z.coerce.number().int().min(1).max(10_000).default(1),
   pageSize: z.coerce.number().int().min(1).max(100).default(25),

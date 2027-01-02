@@ -47,6 +47,8 @@ import { GET as adminUsersRoute, POST as adminCreateUserRoute } from "@/app/api/
 import { POST as adminBlockRoute } from "@/app/api/admin/users/[id]/block/route";
 import { POST as adminAccessLinkRoute } from "@/app/api/admin/users/[id]/access-link/route";
 import { POST as adminRevokeSessionsRoute } from "@/app/api/admin/users/[id]/revoke-sessions/route";
+import { GET as adminUserVaultEnvelopesRoute } from "@/app/api/admin/users/[id]/vault-envelopes/route";
+import { POST as adminUserBackupRestoreRoute } from "@/app/api/admin/users/[id]/backup/restore/route";
 import { DELETE as adminDeleteUserRoute } from "@/app/api/admin/users/[id]/route";
 import { GET as adminAuditRoute } from "@/app/api/admin/audit/route";
 import { GET as adminPolicyRoute, PUT as adminPolicyPutRoute } from "@/app/api/admin/policy/route";
@@ -515,6 +517,79 @@ describe("security: authentication and IDOR/BOLA", () => {
     );
     expect(rejected.status).toBe(400);
     expect(errorCode((await readResponse(rejected)).body)).toBe("BAD_REQUEST");
+  });
+
+  it("admin restores a user backup into another account only after admin password", async () => {
+    const carol = await createActiveUser(admin.userId, "carol");
+    const created = await readResponse<{ backup: { name: string } }>(
+      await userBackupCreateRoute(apiRequest("/api/vault/backups", { headers: aliceHeaders, body: { loginPassword: TEST_LOGIN_PASSWORD } })),
+    );
+    expect(created.status).toBe(201);
+    const download = await userBackupDownloadRoute(
+      apiRequest(`/api/vault/backups/${created.body.backup.name}`, { headers: aliceHeaders }),
+      nameCtx(created.body.backup.name),
+    );
+    expect(download.status).toBe(200);
+    const aliceBackup = JSON.parse(await download.text()) as Record<string, unknown>;
+
+    // A regular user cannot read another user's vault envelopes or restore into another account.
+    const userEnvelopes = await adminUserVaultEnvelopesRoute(
+      apiRequest(`/api/admin/users/${carol.userId}/vault-envelopes`, { headers: aliceHeaders }),
+      ctx(carol.userId),
+    );
+    expect(userEnvelopes.status).toBe(403);
+    const userRestore = await adminUserBackupRestoreRoute(
+      apiRequest(`/api/admin/users/${carol.userId}/backup/restore`, {
+        headers: aliceHeaders,
+        body: { adminPassword: TEST_LOGIN_PASSWORD, backup: aliceBackup },
+      }),
+      ctx(carol.userId),
+    );
+    expect(userRestore.status).toBe(403);
+
+    const envelopesRes = await readResponse<{ vaultId: string; master: Record<string, unknown> }>(
+      await adminUserVaultEnvelopesRoute(
+        apiRequest(`/api/admin/users/${carol.userId}/vault-envelopes`, { headers: adminHeaders }),
+        ctx(carol.userId),
+      ),
+    );
+    expect(envelopesRes.status).toBe(200);
+    expect(envelopesRes.body.vaultId).toBeTruthy();
+    expect(typeof envelopesRes.body.master.ciphertext).toBe("string");
+
+    // Wrong admin password is rejected before any write.
+    const wrongPassword = await adminUserBackupRestoreRoute(
+      apiRequest(`/api/admin/users/${carol.userId}/backup/restore`, {
+        headers: adminHeaders,
+        body: { adminPassword: "Wrong-Password-2026!", backup: aliceBackup },
+      }),
+      ctx(carol.userId),
+    );
+    expect(wrongPassword.status).toBe(403);
+    expect(errorCode((await readResponse(wrongPassword)).body)).toBe("REAUTH_REQUIRED");
+    await clearAdminReauth();
+
+    const restored = await adminUserBackupRestoreRoute(
+      apiRequest(`/api/admin/users/${carol.userId}/backup/restore`, {
+        headers: adminHeaders,
+        body: { adminPassword: TEST_LOGIN_PASSWORD, backup: aliceBackup },
+      }),
+      ctx(carol.userId),
+    );
+    expect(restored.status).toBe(200);
+
+    // Carol got Alice's rows rebound to her account with new ids; Alice keeps her own data.
+    const carolHeaders = (await loginAs("carol", TEST_LOGIN_PASSWORD)).headers;
+    const carolSync = await readResponse<{ items: Array<{ id: string }> }>(
+      await syncRoute(apiRequest("/api/vault/sync", { headers: carolHeaders })),
+    );
+    expect(carolSync.status).toBe(200);
+    expect(carolSync.body.items).toHaveLength(1);
+    expect(carolSync.body.items[0]?.id).not.toBe(fixture.itemId);
+    const aliceSync = await readResponse<{ items: Array<{ id: string }> }>(
+      await syncRoute(apiRequest("/api/vault/sync", { headers: aliceHeaders })),
+    );
+    expect(aliceSync.body.items.map((row) => row.id)).toContain(fixture.itemId);
   });
 
   it("admin operations require re-authentication, cannot target the admin, and blocking kills sessions", async () => {
