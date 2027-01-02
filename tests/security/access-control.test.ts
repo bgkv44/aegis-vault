@@ -446,6 +446,62 @@ describe("security: authentication and IDOR/BOLA", () => {
     expect(bobRow?.id).toBe(bob.userId);
   });
 
+  it("restores a user backup from an older version with removed and missing columns", async () => {
+    const created = await readResponse<{ backup: { name: string } }>(
+      await userBackupCreateRoute(apiRequest("/api/vault/backups", { headers: aliceHeaders, body: { loginPassword: TEST_LOGIN_PASSWORD } })),
+    );
+    expect(created.status).toBe(201);
+    const backupName = created.body.backup.name;
+    const download = await userBackupDownloadRoute(
+      apiRequest(`/api/vault/backups/${backupName}`, { headers: aliceHeaders }),
+      nameCtx(backupName),
+    );
+    expect(download.status).toBe(200);
+    const backup = JSON.parse(await download.text()) as {
+      appVersion?: string;
+      ownerId: string;
+      tables: Record<string, Array<Record<string, unknown>>>;
+    };
+
+    const deleted = await deleteItemRoute(apiRequest(`/api/items/${fixture.itemId}`, { method: "DELETE", headers: aliceHeaders }), ctx(fixture.itemId));
+    expect(deleted.status).toBe(200);
+
+    // Old version: a column was removed since then, and a column added later is absent from the
+    // backup. The removed column is dropped and the missing one is filled from the DB default.
+    backup.appVersion = "1.0.0";
+    for (const rows of Object.values(backup.tables)) {
+      for (const row of rows) {
+        row.legacy_removed_column = "old-value";
+        delete row.crypto_version;
+      }
+    }
+    const restored = await userBackupRestoreUploadRoute(
+      apiRequest("/api/vault/backups/restore", {
+        headers: aliceHeaders,
+        body: { loginPassword: TEST_LOGIN_PASSWORD, backup },
+      }),
+    );
+    expect(restored.status).toBe(200);
+    const sync = await readResponse<{
+      items: Array<{ id: string; deletedAt: string | null }>;
+      categories: Array<{ id: string; cryptoVersion: string }>;
+    }>(await syncRoute(apiRequest("/api/vault/sync", { headers: aliceHeaders })));
+    expect(sync.status).toBe(200);
+    expect(sync.body.items.find((row) => row.id === fixture.itemId)?.deletedAt).toBeNull();
+    expect(sync.body.categories.find((row) => row.id === fixture.categoryId)?.cryptoVersion).toBe("v1");
+
+    // A missing required column without a default rejects the whole backup before writes.
+    for (const row of backup.tables.vault_item ?? []) delete row.ciphertext;
+    const rejected = await userBackupRestoreUploadRoute(
+      apiRequest("/api/vault/backups/restore", {
+        headers: aliceHeaders,
+        body: { loginPassword: TEST_LOGIN_PASSWORD, backup },
+      }),
+    );
+    expect(rejected.status).toBe(400);
+    expect(errorCode((await readResponse(rejected)).body)).toBe("BAD_REQUEST");
+  });
+
   it("admin operations require re-authentication, cannot target the admin, and blocking kills sessions", async () => {
     const noPassword = await adminBlockRoute(apiRequest(`/api/admin/users/${bob.userId}/block`, { headers: adminHeaders, body: { action: "block" } }), ctx(bob.userId));
     expect(noPassword.status).toBe(400);
