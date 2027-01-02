@@ -236,6 +236,20 @@ env_get() {
   sed -n "s/^${key}=//p" "$file" | tail -n 1 | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//"
 }
 
+env_set() {
+  local key="$1" value="$2" file="${3:-.env}"
+  [ -f "$file" ] || return 0
+  local tmp="${file}.tmp.$$"
+  awk -v k="$key" -v v="$value" '
+    BEGIN { done = 0 }
+    index($0, k "=") == 1 { if (!done) { print k "=" v; done = 1 } next }
+    { print }
+    END { if (!done) print k "=" v }
+  ' "$file" > "$tmp" && mv -f "$tmp" "$file"
+  chown "$OWNER" "$file" 2>/dev/null || true
+  chmod 600 "$file" 2>/dev/null || true
+}
+
 is_local_env() {
   local env_domain env_app_url
   env_domain="$(env_get DOMAIN)"
@@ -703,11 +717,24 @@ start_stack() {
   log "Validating Docker Compose configuration..."
   compose config --quiet || die "Docker Compose rejected the configuration."
 
-  ensure_swap
-  log "Building and starting containers (the first run can take several minutes)..."
-  if ! compose up -d --build; then
-    compose logs --tail=50 app caddy 2>/dev/null || true
-    die "Could not start Aegis Vault with Docker Compose."
+  local image_version
+  image_version="$(current_app_version)"
+  if use_prebuilt_app_image "$image_version"; then
+    env_set AEGIS_APP_IMAGE "$AEGIS_APP_IMAGE"
+    log "Starting containers from the prebuilt image..."
+    if ! compose up -d --no-build; then
+      compose logs --tail=50 app caddy 2>/dev/null || true
+      die "Could not start Aegis Vault with Docker Compose."
+    fi
+  else
+    export AEGIS_APP_IMAGE="aegis-vault-app:local"
+    env_set AEGIS_APP_IMAGE "$AEGIS_APP_IMAGE"
+    ensure_swap
+    log "Building and starting containers (the first run can take several minutes)..."
+    if ! compose up -d --build; then
+      compose logs --tail=50 app caddy 2>/dev/null || true
+      die "Could not start Aegis Vault with Docker Compose."
+    fi
   fi
 
   wait_app_healthy
@@ -975,6 +1002,67 @@ wait_update_app_healthy() {
   return 1
 }
 
+# Tries to use the prebuilt application image attached to the GitHub release.
+# Returns 0 and exports AEGIS_APP_IMAGE when the image is ready to run.
+# Returns 1 when the image cannot be used and the server has to build locally.
+use_prebuilt_app_image() {
+  local version="$1"
+  local target="v${version}"
+  local asset="AegisVault-${version}-image.tar.gz"
+  local base="https://github.com/${GITHUB_REPO}/releases/download/${target}"
+  local tmp_dir expected actual image_ref
+  tmp_dir="$(mktemp -d)"
+  log "Downloading prebuilt application image ${asset}..."
+  update_log "Скачивание готового образа приложения..."
+  if ! curl -fsSL --max-time 600 -o "$tmp_dir/$asset" "${base}/${asset}"; then
+    rm -rf "$tmp_dir"
+    warn "Prebuilt image is not available for ${target}. The application will be built on this server."
+    update_log "Готовый образ недоступен, сборка на сервере."
+    return 1
+  fi
+  if ! curl -fsSL --max-time 30 -o "$tmp_dir/SHA256SUMS.txt" "${base}/SHA256SUMS.txt"; then
+    rm -rf "$tmp_dir"
+    warn "Could not download SHA256SUMS.txt for the prebuilt image. Building locally."
+    update_log "Не удалось проверить готовый образ, сборка на сервере."
+    return 1
+  fi
+  expected="$(awk -v name="$asset" '$2 == name { print $1; exit }' "$tmp_dir/SHA256SUMS.txt" 2>/dev/null || true)"
+  if ! printf '%s' "$expected" | grep -Eq '^[0-9a-fA-F]{64}$'; then
+    rm -rf "$tmp_dir"
+    warn "No checksum for ${asset}. Building locally."
+    update_log "Нет контрольной суммы готового образа, сборка на сервере."
+    return 1
+  fi
+  actual="$(sha256sum "$tmp_dir/$asset" | awk '{print $1}')"
+  expected="$(printf '%s' "$expected" | tr 'A-F' 'a-f')"
+  actual="$(printf '%s' "$actual" | tr 'A-F' 'a-f')"
+  if [ "$actual" != "$expected" ]; then
+    rm -rf "$tmp_dir"
+    warn "Checksum mismatch for ${asset}. Building locally."
+    update_log "Контрольная сумма готового образа не совпала, сборка на сервере."
+    return 1
+  fi
+  image_ref="aegis-vault-app:v${version}"
+  log "Loading prebuilt application image..."
+  update_log "Загрузка готового образа в Docker..."
+  if ! gzip -dc "$tmp_dir/$asset" | docker load >/dev/null; then
+    rm -rf "$tmp_dir"
+    warn "Could not load the prebuilt image. Building locally."
+    update_log "Не удалось загрузить готовый образ, сборка на сервере."
+    return 1
+  fi
+  rm -rf "$tmp_dir"
+  if ! docker image inspect "$image_ref" >/dev/null 2>&1; then
+    warn "The prebuilt image has no expected tag ${image_ref}. Building locally."
+    update_log "У готового образа нет нужной метки, сборка на сервере."
+    return 1
+  fi
+  export AEGIS_APP_IMAGE="$image_ref"
+  log "Prebuilt application image ${image_ref} is ready."
+  update_log "Готовый образ ${image_ref} загружен."
+  return 0
+}
+
 resolve_latest_tag() {
   LATEST_TAG=""
   local api="https://api.github.com/repos/${GITHUB_REPO}/releases/latest"
@@ -1012,7 +1100,14 @@ update_abort() {
         fi
       done
     fi
-    compose up -d --build >/dev/null 2>&1 || true
+    if [ -n "${UPDATE_FROM_VERSION:-}" ] && [ "$UPDATE_FROM_VERSION" != "unknown" ] && use_prebuilt_app_image "$UPDATE_FROM_VERSION"; then
+      env_set AEGIS_APP_IMAGE "$AEGIS_APP_IMAGE"
+      compose up -d --no-build >/dev/null 2>&1 || true
+    else
+      export AEGIS_APP_IMAGE="aegis-vault-app:local"
+      env_set AEGIS_APP_IMAGE "$AEGIS_APP_IMAGE"
+      compose up -d --build >/dev/null 2>&1 || true
+    fi
     log "Previous version restored. Check logs: docker compose logs app"
   fi
   if [ -n "$UPDATE_BACKUP_DIR" ] && [ -d "$UPDATE_BACKUP_DIR" ]; then
@@ -1138,11 +1233,21 @@ perform_release_update() {
   fi
   update_log "Конфигурация Docker Compose проверена."
   write_update_status running "starting"
-  update_log "Подготовка памяти (swap) и сборка контейнеров..."
-  ensure_swap
-  update_log "Сборка и запуск контейнеров. Это может занять несколько минут..."
-  if ! compose up -d --build; then
-    update_abort "Could not build and start containers." "starting"
+  if use_prebuilt_app_image "$UPDATE_TO_VERSION"; then
+    env_set AEGIS_APP_IMAGE "$AEGIS_APP_IMAGE"
+    update_log "Запуск контейнеров из готового образа (без сборки)..."
+    if ! compose up -d --no-build; then
+      update_abort "Could not start containers from the prebuilt image." "starting"
+    fi
+  else
+    export AEGIS_APP_IMAGE="aegis-vault-app:local"
+    env_set AEGIS_APP_IMAGE "$AEGIS_APP_IMAGE"
+    update_log "Подготовка памяти (swap) и сборка контейнеров..."
+    ensure_swap
+    update_log "Сборка и запуск контейнеров. Это может занять несколько минут..."
+    if ! compose up -d --build; then
+      update_abort "Could not build and start containers." "starting"
+    fi
   fi
   write_update_status running "verifying"
   update_log "Контейнеры запущены. Ожидание готовности приложения..."

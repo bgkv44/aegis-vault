@@ -11,7 +11,7 @@ jobs:
   release:
     name: Verify, build and publish release
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     services:
       postgres:
@@ -94,10 +94,20 @@ jobs:
       - name: Build release archive
         run: bash scripts/build-release.sh
 
+      - name: Build prebuilt Docker image
+        run: |
+          set -euo pipefail
+          VERSION="$(node -e "process.stdout.write(JSON.parse(require('node:fs').readFileSync('package.json','utf8')).version)")"
+          IMAGE="aegis-vault-app:v${VERSION}"
+          docker build -t "$IMAGE" .
+          docker save "$IMAGE" | gzip -c > "release/AegisVault-${VERSION}-image.tar.gz"
+          (cd release && sha256sum "AegisVault-${VERSION}-image.tar.gz" >> SHA256SUMS.txt)
+
       - name: Verify archive
         run: |
           VERSION="$(node -e "process.stdout.write(JSON.parse(require('node:fs').readFileSync('package.json','utf8')).version)")"
           unzip -l "release/AegisVault-${VERSION}.zip" | grep -q "AegisVault-${VERSION}/install.sh"
+          test -s "release/AegisVault-${VERSION}-image.tar.gz"
           (cd release && sha256sum -c SHA256SUMS.txt)
 
       - name: Publish GitHub release
@@ -129,6 +139,7 @@ jobs:
           } > "$NOTES"
           gh release create "$TAG" \
             "release/AegisVault-${VERSION}.zip" \
+            "release/AegisVault-${VERSION}-image.tar.gz" \
             "release/SHA256SUMS.txt" \
             --title "Aegis Vault ${VERSION}" \
             --notes-file "$NOTES" \
