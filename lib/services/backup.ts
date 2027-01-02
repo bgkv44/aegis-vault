@@ -204,6 +204,65 @@ async function listPublicTables(): Promise<string[]> {
   return rows.map((row) => row.tablename).filter((name) => TABLE_NAME.test(name));
 }
 
+type PublicColumn = { name: string; nullable: boolean; hasDefault: boolean };
+
+async function loadPublicTableColumns(): Promise<Map<string, PublicColumn[]>> {
+  const rows = await getSql()<Array<{ table_name: string; column_name: string; is_nullable: string; column_default: string | null; is_identity: string }>>`
+    select table_name, column_name, is_nullable, column_default, is_identity
+    from information_schema.columns
+    where table_schema = 'public'
+    order by table_name, ordinal_position
+  `;
+  const map = new Map<string, PublicColumn[]>();
+  for (const row of rows) {
+    if (!TABLE_NAME.test(row.table_name)) continue;
+    const list = map.get(row.table_name) ?? [];
+    list.push({
+      name: row.column_name,
+      nullable: row.is_nullable === 'YES',
+      hasDefault: row.column_default !== null || row.is_identity === 'YES',
+    });
+    map.set(row.table_name, list);
+  }
+  return map;
+}
+
+/**
+ * Fits rows from an older backup to the current schema: columns removed since then are
+ * dropped, columns added later are filled from database defaults. Missing required columns
+ * without a default reject the whole backup before any writes.
+ */
+function normalizeRowsForTable(table: string, rows: unknown, columns: PublicColumn[]): Array<Record<string, unknown>> {
+  if (!Array.isArray(rows)) throw Errors.badRequest("Файл не является корректной резервной копией");
+  const allowed = new Set(columns.map((column) => column.name));
+  const normalized: Array<Record<string, unknown>> = [];
+  let keysUsed: string[] | null = null;
+  for (const row of rows) {
+    if (!row || typeof row !== "object" || Array.isArray(row)) {
+      throw Errors.badRequest("Файл не является корректной резервной копией");
+    }
+    const keys = Object.keys(row).filter((key) => allowed.has(key));
+    const sorted = [...keys].sort();
+    if (keysUsed === null) keysUsed = sorted;
+    else if (sorted.length !== keysUsed.length || sorted.some((key, index) => key !== keysUsed![index])) {
+      throw Errors.badRequest("Файл не является корректной резервной копией");
+    }
+    const clean: Record<string, unknown> = {};
+    for (const key of keys) clean[key] = (row as Record<string, unknown>)[key];
+    normalized.push(clean);
+  }
+  if (keysUsed) {
+    const usedSet = new Set(keysUsed);
+    for (const column of columns) {
+      if (usedSet.has(column.name)) continue;
+      if (!column.nullable && !column.hasDefault) {
+        throw Errors.badRequest(`Резервная копия несовместима со схемой базы: не хватает обязательной колонки ${table}.${column.name}`);
+      }
+    }
+  }
+  return normalized;
+}
+
 /** Logical dump of every table in the public schema. Contains no plaintext secrets. */
 export async function createDatabaseBackup(): Promise<DatabaseBackup> {
   const tables = (await listPublicTables()).filter((name) => !EXCLUDED_TABLES.has(name));
@@ -241,6 +300,11 @@ export async function applyDatabaseBackup(backup: DatabaseBackup): Promise<{ res
   validateDatabaseBackup(backup);
   const currentTables = await listPublicTables();
   assertKnownBackupTables(backup, currentTables);
+  const columnsByTable = await loadPublicTableColumns();
+  const normalized: Record<string, Array<Record<string, unknown>>> = {};
+  for (const table of currentTables) {
+    normalized[table] = normalizeRowsForTable(table, backup.tables[table] ?? [], columnsByTable.get(table) ?? []);
+  }
 
   const sql = getAdminSql();
   let rowCount = 0;
@@ -249,11 +313,13 @@ export async function applyDatabaseBackup(backup: DatabaseBackup): Promise<{ res
       await tx.unsafe("set local session_replication_role = replica");
       await tx.unsafe(`truncate table ${currentTables.map(quoteIdent).join(", ")} restart identity cascade`);
       for (const table of currentTables) {
-        const rows = backup.tables[table] ?? [];
+        const rows = normalized[table] ?? [];
         if (rows.length === 0) continue;
         const quoted = quoteIdent(table);
+        const columnList = Object.keys(rows[0]!).map(quoteIdent).join(", ");
+        if (!columnList) continue;
         await tx.unsafe(
-          `insert into ${quoted} select * from jsonb_populate_recordset(null::${quoted}, $1::text::jsonb)`,
+          `insert into ${quoted} (${columnList}) select ${columnList} from jsonb_populate_recordset(null::${quoted}, $1::text::jsonb)`,
           [JSON.stringify(rows)],
         );
         rowCount += rows.length;

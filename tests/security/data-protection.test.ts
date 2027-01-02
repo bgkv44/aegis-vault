@@ -395,6 +395,84 @@ describe("security: data at rest and secret leakage", () => {
     }
   });
 
+  it("restores an admin backup made by an older version with removed and missing columns", async () => {
+    await seedEncryptedData();
+
+    const created = await readResponse<{ backup: { name: string } }>(
+      await adminBackupCreateRoute(
+        apiRequest("/api/admin/backup", {
+          method: "POST",
+          headers: adminHeaders,
+          body: { adminPassword: TEST_LOGIN_PASSWORD },
+        }),
+      ),
+    );
+    expect(created.status).toBe(201);
+    const name = created.body.backup.name;
+    const diskPath = path.join(process.cwd(), "backups", name);
+
+    try {
+      const download = await adminBackupDownloadRoute(
+        apiRequest(`/api/admin/backup/${name}`, {
+          method: "POST",
+          headers: adminHeaders,
+          body: { adminPassword: TEST_LOGIN_PASSWORD },
+        }),
+        { params: Promise.resolve({ name }) },
+      );
+      expect(download.status).toBe(200);
+      const backup = JSON.parse(await download.text()) as {
+        createdAt: string;
+        tables: Record<string, Array<Record<string, unknown>>>;
+      };
+
+      // Simulate an older schema: a column removed since then and a column added later.
+      backup.createdAt = "2026-01-01T00:00:00.000Z";
+      for (const rows of Object.values(backup.tables)) {
+        for (const row of rows) {
+          row.legacy_removed_column = "old-value";
+          delete row.crypto_version;
+        }
+      }
+
+      // A missing required column without a default rejects the whole backup before writes.
+      const broken = JSON.parse(JSON.stringify(backup)) as typeof backup;
+      for (const row of broken.tables.category ?? []) delete row.ciphertext;
+      const rejected = await adminBackupRestoreRoute(
+        apiRequest("/api/admin/backup/restore", {
+          headers: adminHeaders,
+          body: { adminPassword: TEST_LOGIN_PASSWORD, backup: broken },
+        }),
+      );
+      expect(rejected.status).toBe(400);
+      expect(errorCode((await readResponse(rejected)).body)).toBe("BAD_REQUEST");
+      const stillThere = (await getDb().execute(sql`select id from "category"`)) as unknown as Array<{ id: string }>;
+      expect(stillThere.length).toBeGreaterThan(0);
+
+      const restored = await adminBackupRestoreRoute(
+        apiRequest("/api/admin/backup/restore", {
+          headers: adminHeaders,
+          body: { adminPassword: TEST_LOGIN_PASSWORD, backup },
+        }),
+      );
+      expect(restored.status).toBe(200);
+      const db = getDb();
+      const categories = (await db.execute(sql`select crypto_version, parent_id from "category"`)) as unknown as Array<{
+        crypto_version: string;
+        parent_id: string | null;
+      }>;
+      expect(categories.length).toBeGreaterThan(0);
+      for (const row of categories) {
+        expect(row.crypto_version).toBe("v1");
+        expect(row.parent_id).toBeNull();
+      }
+      const users = (await db.execute(sql`select id from "user"`)) as unknown as Array<{ id: string }>;
+      expect(users.some((row) => row.id === admin.userId)).toBe(true);
+    } finally {
+      await unlink(diskPath).catch(() => undefined);
+    }
+  });
+
   it("refuses to decrypt admin backups with a wrong or missing key and restores stored encrypted backups", async () => {
     await seedEncryptedData();
     const backupsDir = path.join(process.cwd(), "backups");
