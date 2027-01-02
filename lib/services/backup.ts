@@ -289,17 +289,21 @@ export async function createDatabaseBackup(): Promise<DatabaseBackup> {
  * Uses the privileged ADMIN_DATABASE_URL role because session_replication_role and TRUNCATE
  * are not available to the normal restricted application role.
  */
-function assertKnownBackupTables(backup: DatabaseBackup, currentTables: string[]): void {
+/** Tables that no longer exist in the current database are skipped, so backups from other versions restore. */
+function skipUnknownBackupTables(backup: DatabaseBackup, currentTables: string[]): void {
   const known = new Set(currentTables);
   for (const name of Object.keys(backup.tables)) {
-    if (!known.has(name)) throw Errors.badRequest(`Резервная копия содержит неизвестную таблицу: ${name}`);
+    if (!known.has(name)) {
+      console.warn("backup.restore_unknown_table_skipped", name);
+      delete backup.tables[name];
+    }
   }
 }
 
 export async function applyDatabaseBackup(backup: DatabaseBackup): Promise<{ restoredTables: string[]; rowCount: number }> {
   validateDatabaseBackup(backup);
   const currentTables = await listPublicTables();
-  assertKnownBackupTables(backup, currentTables);
+  skipUnknownBackupTables(backup, currentTables);
   const columnsByTable = await loadPublicTableColumns();
   const normalized: Record<string, Array<Record<string, unknown>>> = {};
   for (const table of currentTables) {
@@ -343,7 +347,7 @@ export async function restoreDatabaseBackup(params: {
   await assertAdminPassword(params.adminPassword, params.headers, params.actorId);
   // Reject an invalid backup before writing the safety copy.
   validateDatabaseBackup(params.backup);
-  assertKnownBackupTables(params.backup, await listPublicTables());
+  skipUnknownBackupTables(params.backup, await listPublicTables());
   // Safety copy of the current database so the restore can be undone.
   const safety = await storeDatabaseBackup();
   const result = await applyDatabaseBackup(params.backup);

@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { getSql } from "@/lib/db";
@@ -143,18 +143,19 @@ export async function createUserBackup(userId: string): Promise<UserDatabaseBack
 }
 
 /**
- * Strict validation: every table must be a user-content table, every owned row must belong
- * to the current user, and every reference must resolve inside the same backup. Columns that
- * no longer exist in the current schema are dropped, and columns added since the backup was
- * made are filled from database defaults. Any violation rejects the whole restore before writes.
+ * Strict validation: every table must be a user-content table and every reference must resolve
+ * inside the same backup. A backup made in another account or database is imported into the
+ * current account: its rows get the current user id (and new row ids when the owner differs).
+ * Columns that no longer exist in the current schema are dropped, and columns added since the
+ * backup was made are filled from database defaults. Any violation rejects the whole restore
+ * before writes.
  */
 export async function validateUserBackup(userId: string, backup: UserDatabaseBackup): Promise<{
   rowCount: number;
   tables: Record<string, BackupRow[]>;
+  rebind: boolean;
 }> {
-  if (backup.ownerId !== userId) {
-    throw Errors.badRequest("Копия создана в другом аккаунте или базе. Восстановить её можно только там, где она была создана");
-  }
+  const rebind = backup.ownerId !== userId;
   const columns = await loadTableColumns();
   const tables: Record<string, BackupRow[]> = {};
   const source = backup.tables;
@@ -179,15 +180,19 @@ export async function validateUserBackup(userId: string, backup: UserDatabaseBac
       else if (sorted.length !== keysUsed.length || sorted.some((key, index) => key !== keysUsed![index])) {
         badBackup();
       }
-      if (owned && row.user_id !== userId) badBackup();
+      if (owned && row.user_id !== undefined && row.user_id !== null && typeof row.user_id !== "string") {
+        badBackup();
+      }
       const clean: BackupRow = {};
       for (const key of keys) clean[key] = row[key];
+      if (owned) clean.user_id = userId;
       normalized.push(clean);
     }
     if (keysUsed) {
       const usedSet = new Set(keysUsed);
       for (const column of expected) {
         if (usedSet.has(column.name)) continue;
+        if (owned && column.name === "user_id") continue;
         if (!column.nullable && !column.hasDefault) badBackup();
       }
     }
@@ -260,14 +265,57 @@ export async function validateUserBackup(userId: string, backup: UserDatabaseBac
   pairSet("note_tag", "note_id", "tag_id", noteIds, tagIds);
   pairSet("vault_item_tag", "item_id", "tag_id", itemIds, tagIds);
 
-  return { rowCount: totalRows, tables };
+  return { rowCount: totalRows, tables, rebind };
+}
+
+/** Gives imported rows new ids so they can never collide with rows of another user in this database. */
+function remapBackupIds(tables: Record<string, BackupRow[]>): void {
+  const map = new Map<string, string>();
+  for (const table of ["category", "tag", "notebook", "vault_item", "note", "item_revision", "favorite"]) {
+    for (const row of tables[table] ?? []) {
+      const id = asString(row.id);
+      if (id) map.set(id, randomUUID());
+    }
+  }
+  const swap = (value: unknown): unknown => (typeof value === "string" && map.has(value) ? map.get(value)! : value);
+  for (const row of tables.category ?? []) {
+    row.id = swap(row.id);
+    row.parent_id = swap(row.parent_id);
+  }
+  for (const row of tables.tag ?? []) row.id = swap(row.id);
+  for (const row of tables.notebook ?? []) row.id = swap(row.id);
+  for (const row of tables.vault_item ?? []) {
+    row.id = swap(row.id);
+    row.category_id = swap(row.category_id);
+  }
+  for (const row of tables.note ?? []) {
+    row.id = swap(row.id);
+    row.notebook_id = swap(row.notebook_id);
+  }
+  for (const row of tables.item_revision ?? []) {
+    row.id = swap(row.id);
+    row.item_id = swap(row.item_id);
+  }
+  for (const row of tables.favorite ?? []) {
+    row.id = swap(row.id);
+    row.target_id = swap(row.target_id);
+  }
+  for (const row of tables.note_tag ?? []) {
+    row.note_id = swap(row.note_id);
+    row.tag_id = swap(row.tag_id);
+  }
+  for (const row of tables.vault_item_tag ?? []) {
+    row.item_id = swap(row.item_id);
+    row.tag_id = swap(row.tag_id);
+  }
 }
 
 /** Replaces only this user's vault content inside one transaction. Other users are never touched. */
 export async function applyUserBackup(
   userId: string,
-  validated: { rowCount: number; tables: Record<string, BackupRow[]> },
+  validated: { rowCount: number; tables: Record<string, BackupRow[]>; rebind: boolean },
 ): Promise<{ restoredTables: string[]; rowCount: number }> {
+  if (validated.rebind) remapBackupIds(validated.tables);
   const sql = getSql();
   try {
     await sql.begin(async (tx) => {

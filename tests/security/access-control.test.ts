@@ -339,7 +339,7 @@ describe("security: authentication and IDOR/BOLA", () => {
     expect(policy.status).toBe(400);
   });
 
-  it("user backups stay isolated: restore touches only the owner and foreign rows are rejected", async () => {
+  it("user backups stay isolated: restore touches only the owner and a foreign backup is rebound", async () => {
     // Alice creates her own backup and then changes her data.
     const created = await readResponse<{ ok: boolean; backup: { name: string; rowCount: number } }>(
       await userBackupCreateRoute(apiRequest("/api/vault/backups", { headers: aliceHeaders, body: { loginPassword: TEST_LOGIN_PASSWORD } })),
@@ -412,7 +412,18 @@ describe("security: authentication and IDOR/BOLA", () => {
     );
     expect(bobRestoreAlice.status).toBe(404);
 
-    // Bob creates his own backup; Alice tries to upload it into her vault and gets 400.
+    // Bob creates his own backup with a private item; Alice uploads it into her account.
+    const bobItemId = randomUUID();
+    await createItem(bob.userId, {
+      id: bobItemId,
+      categoryId: null,
+      payload: await encryptJson(
+        { type: "login", title: "Bob bank", url: "", username: "bob-login", password: "BOB-SECRET-2026", email: "", phone: "", description: "", customFields: [] },
+        bob.vaultKey,
+        dataAad("item", bob.userId, bobItemId),
+      ),
+      tags: [],
+    });
     const bobCreated = await readResponse<{ backup: { name: string } }>(
       await userBackupCreateRoute(apiRequest("/api/vault/backups", { headers: bobHeaders, body: { loginPassword: TEST_LOGIN_PASSWORD } })),
     );
@@ -429,18 +440,22 @@ describe("security: authentication and IDOR/BOLA", () => {
         body: { loginPassword: TEST_LOGIN_PASSWORD, backup: bobBackup },
       }),
     );
-    expect(foreignAttempt.status).toBe(400);
-    expect(errorCode((await readResponse(foreignAttempt)).body)).toBe("BAD_REQUEST");
+    expect(foreignAttempt.status).toBe(200);
 
-    // Alice's data is unchanged and Bob still has his own records.
+    // Alice gets Bob's rows rebound to her account with new row ids; her old data is replaced.
     const aliceSyncAfter = await readResponse<{ items: Array<{ id: string }> }>(
       await syncRoute(apiRequest("/api/vault/sync", { headers: aliceHeaders })),
     );
-    expect(aliceSyncAfter.body.items.map((row) => row.id)).toContain(fixture.itemId);
+    expect(aliceSyncAfter.body.items).toHaveLength(1);
+    expect(aliceSyncAfter.body.items[0]?.id).not.toBe(bobItemId);
+    expect(aliceSyncAfter.body.items.map((row) => row.id)).not.toContain(fixture.itemId);
+
+    // Bob still has his own record with the original id.
     const bobSync = await readResponse<{ items: Array<{ id: string }> }>(
       await syncRoute(apiRequest("/api/vault/sync", { headers: bobHeaders })),
     );
     expect(bobSync.status).toBe(200);
+    expect(bobSync.body.items.map((row) => row.id)).toContain(bobItemId);
     expect(JSON.stringify(bobSync.body)).not.toContain(fixture.itemId);
     const bobRow = (await getDb().select({ id: userTable.id }).from(userTable).where(eq(userTable.id, bob.userId)))[0];
     expect(bobRow?.id).toBe(bob.userId);
