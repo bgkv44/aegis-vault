@@ -75,17 +75,25 @@ function asString(value: unknown): string | null {
   return typeof value === "string" ? value : null;
 }
 
-async function loadTableColumns(): Promise<Map<string, string[]>> {
-  const rows = await getSql()<Array<{ table_name: string; column_name: string }>>`
-    select table_name, column_name
+type TableColumn = { name: string; nullable: boolean; hasDefault: boolean };
+
+async function loadTableColumns(): Promise<Map<string, TableColumn[]>> {
+  const rows = await getSql()<
+    Array<{ table_name: string; column_name: string; is_nullable: string; column_default: string | null; is_identity: string }>
+  >`
+    select table_name, column_name, is_nullable, column_default, is_identity
     from information_schema.columns
     where table_schema = 'public' and table_name in ('category','tag','notebook','vault_item','note','item_revision','favorite','note_tag','vault_item_tag')
     order by table_name, ordinal_position
   `;
-  const map = new Map<string, string[]>();
+  const map = new Map<string, TableColumn[]>();
   for (const row of rows) {
     const list = map.get(row.table_name) ?? [];
-    list.push(row.column_name);
+    list.push({
+      name: row.column_name,
+      nullable: row.is_nullable === 'YES',
+      hasDefault: row.column_default !== null || row.is_identity === 'YES',
+    });
     map.set(row.table_name, list);
   }
   return map;
@@ -135,15 +143,18 @@ export async function createUserBackup(userId: string): Promise<UserDatabaseBack
 }
 
 /**
- * Strict validation: every table must be a user-content table, every row must have exactly
- * the schema columns, every owned row must belong to the current user, and every reference
- * must resolve inside the same backup. Any violation rejects the whole restore before writes.
+ * Strict validation: every table must be a user-content table, every owned row must belong
+ * to the current user, and every reference must resolve inside the same backup. Columns that
+ * no longer exist in the current schema are dropped, and columns added since the backup was
+ * made are filled from database defaults. Any violation rejects the whole restore before writes.
  */
 export async function validateUserBackup(userId: string, backup: UserDatabaseBackup): Promise<{
   rowCount: number;
   tables: Record<string, BackupRow[]>;
 }> {
-  if (backup.ownerId !== userId) badBackup();
+  if (backup.ownerId !== userId) {
+    throw Errors.badRequest("Копия создана в другом аккаунте или базе. Восстановить её можно только там, где она была создана");
+  }
   const columns = await loadTableColumns();
   const tables: Record<string, BackupRow[]> = {};
   const source = backup.tables;
@@ -156,17 +167,33 @@ export async function validateUserBackup(userId: string, backup: UserDatabaseBac
     if (!Array.isArray(rows)) badBackup();
     const expected = columns.get(name);
     if (!expected || expected.length === 0) badBackup();
-    const expectedSet = new Set(expected);
+    const expectedSet = new Set(expected.map((column) => column.name));
     const owned = (OWNED_TABLES as readonly string[]).includes(name);
+    const normalized: BackupRow[] = [];
+    let keysUsed: string[] | null = null;
     for (const row of rows) {
       if (!row || typeof row !== "object" || Array.isArray(row)) badBackup();
-      const keys = Object.keys(row);
-      if (keys.length !== expected.length || keys.some((key) => !expectedSet.has(key))) badBackup();
+      const keys = Object.keys(row).filter((key) => expectedSet.has(key));
+      const sorted = [...keys].sort();
+      if (keysUsed === null) keysUsed = sorted;
+      else if (sorted.length !== keysUsed.length || sorted.some((key, index) => key !== keysUsed![index])) {
+        badBackup();
+      }
       if (owned && row.user_id !== userId) badBackup();
+      const clean: BackupRow = {};
+      for (const key of keys) clean[key] = row[key];
+      normalized.push(clean);
+    }
+    if (keysUsed) {
+      const usedSet = new Set(keysUsed);
+      for (const column of expected) {
+        if (usedSet.has(column.name)) continue;
+        if (!column.nullable && !column.hasDefault) badBackup();
+      }
     }
     totalRows += rows.length;
     if (totalRows > MAX_ROWS) throw Errors.payloadTooLarge();
-    tables[name] = rows as BackupRow[];
+    tables[name] = normalized;
   }
 
   // Every user-content table is always present in backups; absent tables mean empty.
@@ -262,8 +289,12 @@ export async function applyUserBackup(
       for (const table of INSERT_ORDER) {
         const rows = validated.tables[table] ?? [];
         if (rows.length === 0) continue;
+        const columnList = Object.keys(rows[0]!)
+          .map((column) => `"${column}"`)
+          .join(", ");
+        if (!columnList) continue;
         await tx.unsafe(
-          `insert into "${table}" select * from jsonb_populate_recordset(null::"${table}", $1::text::jsonb)`,
+          `insert into "${table}" (${columnList}) select ${columnList} from jsonb_populate_recordset(null::"${table}", $1::text::jsonb)`,
           [JSON.stringify(rows)],
         );
       }
