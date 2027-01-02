@@ -7,6 +7,7 @@ import { getDb } from "@/lib/db";
 import { auditLog } from "@/lib/db/schema";
 import { getRedis } from "@/lib/redis";
 import { resetUpdateCache } from "@/lib/services/updates";
+import { APP_VERSION } from "@/lib/version";
 import { GET as adminUpdatesGet, POST as adminUpdatesPost } from "@/app/api/admin/updates/route";
 import { TEST_LOGIN_PASSWORD, createActiveAdmin, createActiveUser, loginAs, resetDatabase } from "../helpers/db";
 import { apiRequest, errorCode, readResponse } from "../helpers/api";
@@ -79,7 +80,7 @@ describe("admin updates API", () => {
     expect(response.status).toBe(200);
     expect(response.body.updateAvailable).toBe(true);
     expect(response.body.latest.version).toBe("99.0.0");
-    expect(response.body.currentVersion).toBe("1.1.0");
+    expect(response.body.currentVersion).toBe(APP_VERSION);
     expect(response.body.helper.installed).toBe(false);
   });
 
