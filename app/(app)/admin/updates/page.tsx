@@ -110,8 +110,19 @@ function stepLabel(step: string | null): string {
   return UPDATE_STEPS.find((stage) => stage.key === step)?.label ?? "подготовка";
 }
 
-function RequestStateCard({ request, restarting, currentVersion }: { request: UpdateRequestState; restarting: boolean; currentVersion: string }) {
+function RequestStateCard({
+  request,
+  restarting,
+  currentVersion,
+  latestVersion,
+}: {
+  request: UpdateRequestState;
+  restarting: boolean;
+  currentVersion: string;
+  latestVersion: string | null;
+}) {
   const pending = request.state === "requested" || request.state === "running";
+  const newerRelease = pending && latestVersion && `v${latestVersion}` !== request.target ? latestVersion : null;
   const currentIndex =
     request.state === "done" ? UPDATE_STEPS.length - 1 : UPDATE_STEPS.findIndex((stage) => stage.key === request.step);
   const label =
@@ -142,6 +153,11 @@ function RequestStateCard({ request, restarting, currentVersion }: { request: Up
           <p className="font-semibold">{label}</p>
           {restarting ? <p className="text-xs opacity-80">Панель перезапускается. Подождите, страница обновится автоматически.</p> : null}
           {request.target ? <p className="font-mono text-[11px] opacity-80">Цель: {request.target}</p> : null}
+          {newerRelease ? (
+            <p className="text-xs opacity-90">
+              Уже вышла версия {newerRelease}. Её можно будет установить после завершения обновления до {request.target}.
+            </p>
+          ) : null}
         </div>
       </div>
 
@@ -313,10 +329,15 @@ export default function AdminUpdatesPage() {
           ) : null}
 
           {status.request ? (
-            <RequestStateCard request={status.request} restarting={restarting} currentVersion={status.currentVersion} />
+            <RequestStateCard
+              request={status.request}
+              restarting={restarting}
+              currentVersion={status.currentVersion}
+              latestVersion={status.latest?.version ?? null}
+            />
           ) : null}
 
-          {status.updateAvailable && status.latest ? (
+          {status.requestPending ? null : status.updateAvailable && status.latest ? (
             <>
               <Card className="border-primary/35 bg-primary/[0.04]">
                 <CardHeader className="flex-row flex-wrap items-start justify-between gap-3">
