@@ -431,7 +431,7 @@ describe("security: data at rest and secret leakage", () => {
         tables: Record<string, Array<Record<string, unknown>>>;
       };
 
-      // Simulate an older schema: a column removed since then and a column added later.
+      // Simulate an older schema: a column and a table removed since then, and a column added later.
       backup.createdAt = "2026-01-01T00:00:00.000Z";
       for (const rows of Object.values(backup.tables)) {
         for (const row of rows) {
@@ -439,6 +439,7 @@ describe("security: data at rest and secret leakage", () => {
           delete row.crypto_version;
         }
       }
+      backup.tables.legacy_removed_table = [{ id: "legacy" }];
 
       // A missing required column without a default rejects the whole backup before writes.
       const broken = JSON.parse(JSON.stringify(backup)) as typeof backup;

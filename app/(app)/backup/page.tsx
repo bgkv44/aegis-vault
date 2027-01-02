@@ -167,9 +167,12 @@ export default function UserBackupPage() {
       setOldMasterPassword("");
       setCurrentMasterPassword("");
       setMigrationLoginPassword("");
+      setMigrationUserFile(null);
+      setMigrationFullFile(null);
       setMigrationDone(`Данные перенесены в ваш аккаунт: строк — ${result.rowCount}.`);
       toast.success("Данные из другой базы перенесены в ваш аккаунт");
       await load(true);
+      await vault.refresh().catch(() => undefined);
     } catch (err) {
       if (err instanceof ApiClientError && err.status === 401) {
         window.location.assign("/login?expired=1");
@@ -276,6 +279,7 @@ export default function UserBackupPage() {
         });
         toast.success("Ваши данные восстановлены из копии");
         await load(true);
+        await vault.refresh().catch(() => undefined);
       }
     } catch (err) {
       if (err instanceof ApiClientError && err.status === 401) {

@@ -181,6 +181,11 @@ describe("security: authentication and IDOR/BOLA", () => {
       userBackupRestoreUploadRoute(apiRequest("/api/vault/backups/restore", { body: { loginPassword: TEST_LOGIN_PASSWORD, backup: {} } })),
       adminSessionsRoute(apiRequest("/api/admin/sessions")),
       adminSessionRoute(apiRequest("/api/admin/sessions/some-session", { method: "DELETE", body: { adminPassword: TEST_LOGIN_PASSWORD } }), ctx("some-session")),
+      adminUserVaultEnvelopesRoute(apiRequest("/api/admin/users/some-user/vault-envelopes"), ctx("some-user")),
+      adminUserBackupRestoreRoute(
+        apiRequest("/api/admin/users/some-user/backup/restore", { body: { adminPassword: TEST_LOGIN_PASSWORD, backup: {} } }),
+        ctx("some-user"),
+      ),
       masterEnvelopeRoute(apiRequest("/api/vault/master-envelope", { method: "PUT", body: {} })),
       recoveryEnvelopeRoute(apiRequest("/api/vault/recovery-envelope", { method: "PUT", body: {} })),
       keyVerifierRoute(apiRequest("/api/vault/key-verifier", { method: "POST", body: {} })),

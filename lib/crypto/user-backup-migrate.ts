@@ -42,7 +42,6 @@ export type MigrateUserBackupInput = {
 };
 
 const ID_TABLES = ["category", "tag", "notebook", "vault_item", "note", "item_revision", "favorite"] as const;
-const USER_TABLES = ["category", "tag", "notebook", "vault_item", "note", "item_revision", "favorite"] as const;
 const ENCRYPTED_TABLES: Array<{ table: string; kind: EncryptedPayloadKind }> = [
   { table: "category", kind: "category" },
   { table: "tag", kind: "tag" },
@@ -145,6 +144,11 @@ export async function migrateUserBackup(input: MigrateUserBackupInput): Promise<
       throw new Error("Неверный мастер-пароль текущего аккаунта");
     }
 
+    for (const rows of Object.values(input.userBackup.tables)) {
+      if (!Array.isArray(rows) || rows.some((row) => !row || typeof row !== "object" || Array.isArray(row))) {
+        throw new Error("Копия повреждена: неверный формат таблиц");
+      }
+    }
     const tables: UserBackupTables = {};
     for (const name of INSERT_ORDER) {
       tables[name] = backupRows(input.userBackup.tables, name).map((row) => ({ ...row }));
@@ -260,4 +264,3 @@ export async function migrateUserBackup(input: MigrateUserBackupInput): Promise<
   }
 }
 
-export { USER_TABLES };

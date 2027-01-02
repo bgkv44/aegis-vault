@@ -184,6 +184,23 @@ describe("user backup migration between accounts", () => {
     expect(newNote).toEqual(notePayload);
   });
 
+  it("rejects a damaged backup instead of silently dropping data", async () => {
+    const { userBackup, fullBackup } = await buildOldData();
+    const newEnvelope = await wrapVaultKey(await generateVaultKey(), NEW_MASTER, NEW_VAULT);
+    const damaged = { ...userBackup, tables: { ...userBackup.tables, vault_item: "not-an-array" } } as unknown as UserBackupPayload;
+    await expect(
+      migrateUserBackup({
+        userBackup: damaged,
+        oldFullBackup: fullBackup,
+        oldMasterPassword: OLD_MASTER,
+        currentUserId: NEW_USER,
+        currentVaultId: NEW_VAULT,
+        currentMasterEnvelope: newEnvelope,
+        currentMasterPassword: NEW_MASTER,
+      }),
+    ).rejects.toThrow("Копия повреждена");
+  });
+
   it("rejects a wrong old master password or a wrong current master password", async () => {
     const { userBackup, fullBackup } = await buildOldData();
     const newKey = await generateVaultKey();

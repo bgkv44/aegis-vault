@@ -88,7 +88,14 @@ export default function AdminBackupPage() {
     setMDone(null);
     try {
       const parsed = JSON.parse(await file.text()) as Partial<UserBackupPayload>;
-      if (parsed?.format !== "aegis-vault-user-backup" || parsed.version !== 1 || typeof parsed.ownerId !== "string" || !parsed.tables || typeof parsed.tables !== "object") {
+      if (
+        parsed?.format !== "aegis-vault-user-backup" ||
+        parsed.version !== 1 ||
+        typeof parsed.ownerId !== "string" ||
+        !parsed.tables ||
+        typeof parsed.tables !== "object" ||
+        Array.isArray(parsed.tables)
+      ) {
         throw new Error("bad");
       }
       setMUserFile({ name: file.name, backup: parsed as UserBackupPayload });
@@ -105,7 +112,13 @@ export default function AdminBackupPage() {
     setMDone(null);
     try {
       const parsed = JSON.parse(await file.text()) as Partial<FullBackupPayload>;
-      if (parsed?.format !== "aegis-vault-backup" || parsed.version !== 1 || !parsed.tables || typeof parsed.tables !== "object") {
+      if (
+        parsed?.format !== "aegis-vault-backup" ||
+        parsed.version !== 1 ||
+        !parsed.tables ||
+        typeof parsed.tables !== "object" ||
+        Array.isArray(parsed.tables)
+      ) {
         throw new Error("bad");
       }
       setMFullFile({ name: file.name, backup: parsed as FullBackupPayload });
@@ -146,6 +159,8 @@ export default function AdminBackupPage() {
       setMOldMaster("");
       setMTargetMaster("");
       setMAdminPassword("");
+      setMUserFile(null);
+      setMFullFile(null);
       setMDone(`Копия восстановлена в выбранный аккаунт: строк — ${result.rowCount}.`);
       toast.success("Копия пользователя восстановлена в аккаунт");
     } catch (err) {
